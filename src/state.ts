@@ -12,8 +12,14 @@ export interface SuiteItem {
 export interface LeakFinderState {
   /** Sequence of "a"/"b" partition choices taken so far. */
   steps: string;
+  /** Next predecessor to replay; the target index means all predecessors were checked. */
+  singletonIndex?: number;
   /** Absent in saved searches that predate mandatory verification of the isolated target. */
   isolationVerified?: true;
+  /** Older isolation checks could count a pass and a skip together as a pass. */
+  allIsolatedRepeatsVerified?: true;
+  /** Forwarded arguments for which the isolation result was observed. Absent in older searches. */
+  playwrightArgs?: string[];
   /** Id of the failing test whose leak we are hunting, if any. */
   target: string | null;
   /** Ordered snapshot of the collected suite, taken on the first run. */
@@ -94,6 +100,18 @@ function parseState(value: unknown): LeakFinderState | null {
   if (!isRecord(value)) {
     return null;
   }
+  const state = parseBisectionState(value);
+  if (!state || value.singletonIndex === undefined) return state;
+
+  const index = value.singletonIndex;
+  if (typeof index !== "number" || !Number.isSafeInteger(index) ||
+      index < 0 || index > state.items.findIndex((item) => item.id === state.target)) {
+    return null;
+  }
+  return { ...state, singletonIndex: index };
+}
+
+function parseBisectionState(value: Record<string, unknown>): LeakFinderState | null {
   const { steps, target, items } = value;
   if (
     typeof steps !== "string" ||
@@ -107,9 +125,15 @@ function parseState(value: unknown): LeakFinderState | null {
   if (!hasConsistentSearchState(steps, target, items)) {
     return null;
   }
-  return value.isolationVerified === true
-    ? { steps, target, items, isolationVerified: true }
-    : { steps, target, items };
+  const { playwrightArgs } = value;
+  if (playwrightArgs !== undefined && (
+    !Array.isArray(playwrightArgs) || !playwrightArgs.every((arg) => typeof arg === "string")
+  )) return null;
+  const state: LeakFinderState = { steps, target, items };
+  if (value.isolationVerified === true) state.isolationVerified = true;
+  if (value.allIsolatedRepeatsVerified === true) state.allIsolatedRepeatsVerified = true;
+  if (playwrightArgs !== undefined) state.playwrightArgs = playwrightArgs;
+  return state;
 }
 
 function hasConsistentSearchState(

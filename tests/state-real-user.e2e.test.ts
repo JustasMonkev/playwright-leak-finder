@@ -12,7 +12,9 @@ const stateFile = (cwd: string): string => path.join(stateDirectory(cwd), "state
 const targetId = "scenario.spec.ts › target";
 const writerId = "scenario.spec.ts › writer";
 const singleLeakSnapshot = {
+  playwrightArgs: [],
   isolationVerified: true,
+  allIsolatedRepeatsVerified: true,
   steps: "a",
   target: targetId,
   items: [
@@ -37,12 +39,42 @@ describe("persisted state through real user workflows", () => {
     return JSON.parse(await readFile(stateFile(cwd), "utf8"));
   }
 
-  it("rechecks an unverified target before resuming an older search", { timeout: 120_000 }, async () => {
+  it("does not reuse project A's isolation result in project B", { timeout: 120_000 }, async () => {
+    const cwd = await createProject({
+      "playwright.config.cjs": "module.exports = { projects: [{ name: 'A' }, { name: 'B' }], outputDir: __dirname + '/test-results' };",
+      "scenario.spec.cjs": [
+        "const { test, expect } = require('@playwright/test');",
+        "let dirty = false;",
+        "test('writer', () => { dirty = true; });",
+        "test('target', ({}, info) => { expect(dirty || info.project.name === 'B').toBe(false); });",
+      ].join("\n"),
+    });
+
+    expect((await runCli(cwd, "--project=A")).code).toBe(0);
+    const before = await readFile(stateFile(cwd), "utf8");
+    const invalid = await runCli(cwd, "--project=A", "--workers=2");
+    expect(invalid.code).toBe(1);
+    expect(invalid.stderr).toContain("Cannot forward --workers=2");
+    expect(await readFile(stateFile(cwd), "utf8")).toBe(before);
+
+    const changed = await runCli(cwd, "--project=B", "--auto");
+    expect(changed.stdout).not.toContain("Leak found in:");
+    expect(changed.code).toBe(2);
+    expect(changed.stdout).toContain("forwarded Playwright arguments differ");
+    expect(await readFile(stateFile(cwd), "utf8")).toBe(before);
+    expect((await runCli(cwd, "--project=A")).stdout).toContain("Leak found in: scenario.spec.cjs › writer");
+    await runCli(cwd, "--reset");
+    const independent = await runCli(cwd, "--project=B");
+    expect(independent.code).toBe(2);
+    expect(independent.stdout).toContain("unexpected outcome on its own");
+  });
+
+  it.each([{}, { isolationVerified: true }])("rechecks legacy isolation without argument context: %j", { timeout: 120_000 }, async (legacy) => {
     const cwd = await project("single-leak.spec.ts");
     const spec = path.join(cwd, "scenario.spec.ts");
     const original = await readFile(spec, "utf8");
     await writeFile(spec, original.replace("expect(shared)", "test.skip(shared.length === 0); expect(shared)"));
-    const oldState = JSON.stringify({ steps: "a", target: targetId, items: singleLeakSnapshot.items });
+    const oldState = JSON.stringify({ ...legacy, steps: "a", target: targetId, items: singleLeakSnapshot.items });
     await mkdir(stateDirectory(cwd));
     await writeFile(stateFile(cwd), oldState);
 
@@ -52,6 +84,32 @@ describe("persisted state through real user workflows", () => {
     expect(replay.stdout).toContain("inconclusive");
     expect(replay.stdout).not.toContain("Leak found in:");
     expect(await readFile(stateFile(cwd), "utf8")).toBe(oldState);
+  });
+
+  it("does not discard project B's writer using a legacy partition from project A", { timeout: 120_000 }, async () => {
+    const cwd = await createProject({
+      "playwright.config.cjs": "module.exports = { projects: [{ name: 'A' }, { name: 'B' }] };",
+      "scenario.spec.cjs": [
+        "const { test, expect } = require('@playwright/test');",
+        "let dirty = false;",
+        "test('writer in B', ({}, info) => { dirty = info.project.name === 'B'; });",
+        "test('innocent one', () => {});",
+        "test('writer in A', ({}, info) => { if (info.project.name === 'A') dirty = true; });",
+        "test('innocent two', () => {});",
+        "test('target', () => { expect(dirty).toBe(false); });",
+      ].join("\n"),
+    });
+    expect((await runCli(cwd, "--project=A")).code).toBe(0);
+    expect((await runCli(cwd, "--project=A")).code).toBe(0);
+    const legacy = JSON.parse(await readFile(stateFile(cwd), "utf8"));
+    expect(legacy.steps).toBe("ba");
+    delete legacy.playwrightArgs;
+    await writeFile(stateFile(cwd), JSON.stringify(legacy));
+
+    const result = await runCli(cwd, "--auto", "--project=B");
+    expect(result.stdout).toContain("Leak found in: scenario.spec.cjs › writer in B");
+    expect(result.code).toBe(0);
+    expect(await savedState(cwd)).toMatchObject({ playwrightArgs: ["--project=B"] });
   });
 
   it("keeps status and reset truthful before, during, and after a search", { timeout: 120_000 }, async () => {
@@ -175,10 +233,17 @@ describe("persisted state through real user workflows", () => {
     const result = await runCli(cwd, "--auto");
     expect(result.code).toBe(2);
     expect(result.stdout).toContain(
-      "The search cannot narrow any further: no single earlier test makes the target fail.",
+      "No individual predecessor reproduced the target failure in this search.",
     );
     expect(result.stdout).not.toContain("Leak found in:");
     expect(existsSync(stateFile(cwd))).toBe(true);
+
+    // A completed search must not start Playwright, even on a later CLI invocation.
+    await writeFile(path.join(cwd, "playwright.config.ts"), 'throw new Error("unexpected replay");');
+    const resumed = await runCli(cwd, "--auto");
+    expect(resumed.code).toBe(2);
+    expect(resumed.stdout).toContain("No individual predecessor reproduced");
+    expect((await runCli(cwd, "--status")).stdout).toContain("Search finished");
   });
 
   it("keeps completed state stable across a repeated invocation", { timeout: 120_000 }, async () => {
@@ -232,5 +297,24 @@ describe("persisted state through real user workflows", () => {
     }));
     expect(directories[0]).not.toBe(directories[1]);
     expect(await savedState(cwd)).toEqual(singleLeakSnapshot);
+  });
+
+  it("finds a singleton writer masked by a cleaner in the first partition", { timeout: 120_000 }, async () => {
+    const cwd = await createProject({
+      "playwright.config.cjs": "module.exports = { outputDir: __dirname + '/test-results' };",
+      "scenario.spec.cjs": [
+        "const { test, expect } = require('@playwright/test');",
+        "let dirty = false, masked = false;",
+        "test('writer', () => { dirty = true; });",
+        "test('mask', () => { masked = true; });",
+        "test('unmask', () => { masked = false; });",
+        "test('unrelated', () => {});",
+        "test('target', () => { expect(dirty && !masked).toBe(false); });",
+      ].join("\n"),
+    });
+
+    const result = await runCli(cwd, "--auto");
+    expect(result.stdout).toContain("Leak found in: scenario.spec.cjs › writer");
+    expect(result.code).toBe(0);
   });
 });

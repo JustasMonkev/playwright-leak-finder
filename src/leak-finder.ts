@@ -1,5 +1,6 @@
-import { selectPartition, suspectRange, type SuspectRange } from "./bizect";
+import { nextUncheckedSingleton, selectPartition, suspectRange, type SuspectRange } from "./bizect";
 import type { TestResult, TestRunner } from "./playwright";
+import { parseProjectFilters } from "./playwright-options";
 import type { LeakFinderState, StateStore, SuiteItem } from "./state";
 
 export interface LeakFinderReport {
@@ -27,14 +28,24 @@ export class LeakFinder {
 
   async run(passthroughArgs: string[] = []): Promise<LeakFinderReport> {
     const state = await this.store.load();
-    if (state.target === null) {
-      return this.captureTarget(passthroughArgs);
+    const savedArgs = state.playwrightArgs;
+    if (state.target === null || savedArgs === undefined) {
+      return this.captureTarget(passthroughArgs, state.target);
+    }
+    if (savedArgs.length !== passthroughArgs.length ||
+      savedArgs.some((arg, index) => arg !== passthroughArgs[index])) {
+      // This path bypasses the runner, but reserved flags are still CLI errors.
+      parseProjectFilters(passthroughArgs);
+      return done([
+        "The forwarded Playwright arguments differ from those used for the saved search.",
+        "Use the same arguments to resume it, or run --reset before starting a different search.",
+      ]);
     }
     return this.bisect(state, passthroughArgs);
   }
 
   /** First run: execute the suite until something fails and remember it. */
-  private async captureTarget(args: string[]): Promise<LeakFinderReport> {
+  private async captureTarget(args: string[], savedTarget: string | null): Promise<LeakFinderReport> {
     const { results } = await this.runner.run({
       stopOnFirstFailure: true,
       passthroughArgs: args,
@@ -51,6 +62,12 @@ export class LeakFinder {
     if (!failure) {
       return done(["No test failed: there is no target to bisect."]);
     }
+    if (savedTarget !== null && failure.id !== savedTarget) {
+      return done([
+        `The first failure was ${failure.id}, not the saved target ${savedTarget}.`,
+        "The saved search is unchanged. Run --reset to start a different search.",
+      ]);
+    }
 
     const isolationProblem = await this.verifyIsolation(failure, args);
     if (isolationProblem) return isolationProblem;
@@ -59,6 +76,8 @@ export class LeakFinder {
       steps: "a",
       target: failure.id,
       isolationVerified: true,
+      allIsolatedRepeatsVerified: true,
+      playwrightArgs: [...args],
       items: results.map(snapshotItem),
     };
     await this.store.save(state);
@@ -75,6 +94,7 @@ export class LeakFinder {
       locations: [target],
       passthroughArgs: args,
       quiet: true,
+      requireAllRepeats: true,
     });
     const alone = isolated.length === 1 ? isolated[0] : undefined;
     const verdict = alone?.id === target.id && alone.file === target.file && alone.line === target.line
@@ -113,20 +133,19 @@ export class LeakFinder {
       return done([reason, `Current target is: ${state.target}`]);
     }
 
-    const range = suspectRange(targetIndex, state.steps);
-    const suspectCount = range.end - range.start;
-    if (suspectCount === 0) {
-      return done([
-        "The search cannot narrow any further: no single earlier test makes the target fail.",
-        "The leak probably needs more than one test, so bisection cannot pin it down.",
-        "Run --reset to start over.",
-      ]);
+    let range = suspectRange(targetIndex, state.steps);
+    const scanning = range.start === range.end;
+    if (scanning) {
+      const index = nextUncheckedSingleton(targetIndex, state.steps, state.singletonIndex ?? 0);
+      if (index >= targetIndex) return noSingleLeak();
+      range = { start: index, end: index + 1 };
     }
+    const suspectCount = range.end - range.start;
 
-    if (state.isolationVerified !== true) {
+    if (state.allIsolatedRepeatsVerified !== true) {
       const isolationProblem = await this.verifyIsolation(items[targetIndex]!, args);
       if (isolationProblem) return isolationProblem;
-      state = { ...state, items, isolationVerified: true };
+      state = { ...state, items, isolationVerified: true, allIsolatedRepeatsVerified: true };
       await this.store.save(state);
     }
 
@@ -165,11 +184,25 @@ export class LeakFinder {
       );
     }
 
-    // Narrow to the half that still hides the leak, then test its first half ("a") next.
+    // A passing group can mask a leaking member. If the binary path ends
+    // without a witness, check the singletons it never replayed on their own.
     const narrowedSteps = targetFailed ? state.steps : otherHalfSteps(state.steps);
-    const nextState: LeakFinderState = { ...state, steps: `${narrowedSteps}a`, items };
-    await this.store.save(nextState);
+    const nextState: LeakFinderState = scanning
+      ? { ...state, items }
+      : { ...state, steps: `${narrowedSteps}a`, items };
     const remaining = suspectRange(targetIndex, narrowedSteps);
+    if (scanning || remaining.start === remaining.end) {
+      const next = nextUncheckedSingleton(targetIndex, nextState.steps, scanning ? range.end : 0);
+      await this.store.save({ ...nextState, singletonIndex: next });
+      if (next >= targetIndex) return noSingleLeak();
+      return progress([
+        scanning
+          ? "This individual test did not reproduce the failure."
+          : "Bisection exhausted its path; another test could have masked a leak in a passing group.",
+        `Next individual replay: ${items[next]!.id}`,
+      ]);
+    }
+    await this.store.save(nextState);
     return progress([
       targetFailed
         ? "The group selected still fails. Let's do a new partition."
@@ -178,6 +211,14 @@ export class LeakFinder {
       `Current target is: ${nextState.target}`,
     ]);
   }
+}
+
+function noSingleLeak(): LeakFinderReport {
+  return done([
+    "No individual predecessor reproduced the target failure in this search.",
+    "The original failure may require a combination of tests, or may not reproduce consistently.",
+    "Run --reset to start over.",
+  ]);
 }
 
 function matchesSelection(

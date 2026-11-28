@@ -91,7 +91,9 @@ describe("LeakFinder", () => {
     const items = suite(["one", sameId ? "one" : "two", "three", "four", "target"]);
     const target = items[4]!.id;
     const store = new MemoryStateStore();
-    await store.save({ items, target, steps, isolationVerified: true });
+    await store.save({
+      items, target, steps, isolationVerified: true, allIsolatedRepeatsVerified: true, playwrightArgs: [],
+    });
     const runner: TestRunner = {
       list: async () => items,
       run: async () => ({
@@ -130,18 +132,35 @@ describe("LeakFinder", () => {
     expect((await finder.run()).leakCandidate).toBe(items[0]!.id);
   });
 
-  it("resumes a legacy search and saves the collected suite with the next step", async () => {
+  it.each(["missing snapshot", "exhausted partition"])("recaptures a legacy search: %s", async (legacy) => {
     const items = suite(["one", "two", "three", "four", "five", "target", "after"]);
     const target = items[5]!.id;
     const listed = items.map((item) => ({ ...item, runnerMetadata: 1n }));
     const runner = new FakeRunner(listed, items[0]!.id, target);
     const store = new MemoryStateStore();
-    await store.save({ steps: "bb", target, items: [] });
+    await store.save({ steps: "bbba", target, items: legacy === "missing snapshot" ? [] : items.slice(1, 6) });
 
     const report = await new LeakFinder(runner, store).run();
 
-    expect(report.lines).toContain("Suspects remaining: 3");
-    expect(await store.load()).toEqual({ items, target, steps: "aa", isolationVerified: true });
+    expect(report.lines).toContain("Suspects remaining: 5");
+    expect(await store.load()).toEqual({
+      items: items.slice(0, 6), target, steps: "a",
+      isolationVerified: true, allIsolatedRepeatsVerified: true, playwrightArgs: [],
+    });
+  });
+
+  it("keeps a legacy search untouched when a different test fails first", async () => {
+    const items = suite(["writer", "new target", "old target"]);
+    const runner = new FakeRunner(items, items[0]!.id, items[1]!.id);
+    const store = new MemoryStateStore();
+    const legacy = { steps: "a", target: items[2]!.id, items };
+    await store.save(legacy);
+
+    const report = await new LeakFinder(runner, store).run(["--project=B"]);
+
+    expect(report.done).toBe(true);
+    expect(report.lines[0]).toContain("not the saved target");
+    expect(await store.load()).toEqual(legacy);
   });
 
   it("sets the target on the first failing run", async () => {
@@ -280,10 +299,10 @@ describe("LeakFinder", () => {
   });
 
   it("stops instead of looping when no single test reproduces the failure", async () => {
-    // The victim only fails when BOTH earlier tests ran, so every half passes
-    // and bisection can never pin it on one test.
+    // The first group still fails, but no individual test does.
+    const singletons: string[] = [];
     class PairLeakRunner implements TestRunner {
-      private readonly items = suite(["test1", "test2", "test3"]);
+      private readonly items = suite(["test1", "test2", "test3", "test4", "test5", "test6", "target"]);
 
       async list(): Promise<TestItem[]> {
         return this.items;
@@ -298,11 +317,12 @@ describe("LeakFinder", () => {
             )
           : this.items;
         const ids = selected.map((item) => item.id);
+        if (ids.length === 2) singletons.push(ids[0]!);
         const fails =
           ids.includes("demo.spec.ts › test1") && ids.includes("demo.spec.ts › test2");
         const results: RunOutcome["results"] = selected.map((item) => ({
           ...item,
-          status: item.id === "demo.spec.ts › test3" && fails ? "failed" : "passed",
+          status: item.id === "demo.spec.ts › target" && fails ? "failed" : "passed",
         }));
         return {
           exitCode: results.some((r) => r.status === "failed") ? 1 : 0,
@@ -316,19 +336,21 @@ describe("LeakFinder", () => {
     await finder.run();
 
     let result = await finder.run();
-    for (let step = 0; step < 10 && !result.lines[0]!.startsWith("The search"); step += 1) {
+    for (let step = 0; step < 10 && !result.done; step += 1) {
       result = await finder.run();
     }
 
     expect(result.lines[0]).toBe(
-      "The search cannot narrow any further: no single earlier test makes the target fail.",
+      "No individual predecessor reproduced the target failure in this search.",
     );
     expect(result.leakCandidate).toBeNull();
+    expect(await finder.run()).toEqual(result);
+    expect(singletons.sort()).toEqual(suite(["test1", "test2", "test3", "test4", "test5", "test6"]).map((item) => item.id));
   });
 
   it("runs everything when the target is no longer collected", async () => {
     const store = new MemoryStateStore();
-    await store.save({ steps: "a", target: "demo.spec.ts › removed", items: suite(["test1", "test2", "test3", "test4", "test5", "test6"]) });
+    await store.save({ steps: "a", target: "demo.spec.ts › removed", items: suite(["test1", "test2", "test3", "test4", "test5", "test6"]), playwrightArgs: [] });
     const finder = new LeakFinder(leakySuite(), store);
 
     const result = await finder.run();
@@ -345,7 +367,7 @@ describe("LeakFinder", () => {
       "none",
     );
     const store = new MemoryStateStore();
-    await store.save({ steps: "a", target: "demo.spec.ts › test1", items: suite(["test1", "test2"]) });
+    await store.save({ steps: "a", target: "demo.spec.ts › test1", items: suite(["test1", "test2"]), playwrightArgs: [] });
     const finder = new LeakFinder(runner, store);
 
     const result = await finder.run();
