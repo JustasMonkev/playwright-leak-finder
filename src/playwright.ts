@@ -1,25 +1,18 @@
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { copyFile, mkdtemp, readFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildRunArgs, parseProjectFilters } from "./playwright-options";
-import type { ProjectReport, RunReport } from "./playwright-report";
+import type { RunReport } from "./playwright-report";
+import { snapshotItem, type SuiteItem } from "./state";
 
-export interface TestItem {
-  /** Stable id: relative file path plus the full title path. */
-  id: string;
-  file: string;
-  line: number;
-}
-
+export interface TestItem extends SuiteItem {}
 export type TestStatus = "passed" | "failed" | "skipped";
 
-export interface TestResult {
-  id: string;
-  file: string;
-  line: number;
+export interface TestResult extends TestItem {
   status: TestStatus;
 }
 
@@ -43,12 +36,9 @@ export interface RunOptions {
 
 /** The Playwright child was stopped because this process received a signal. */
 export class PlaywrightInterruptedError extends Error {
-  readonly signal: NodeJS.Signals;
-
-  constructor(signal: NodeJS.Signals) {
+  constructor(readonly signal: NodeJS.Signals) {
     super(`Playwright was interrupted by ${signal}`);
     this.name = "PlaywrightInterruptedError";
-    this.signal = signal;
   }
 }
 
@@ -73,7 +63,7 @@ export class PlaywrightRunner implements TestRunner {
 
   async list(passthroughArgs: string[] = []): Promise<TestItem[]> {
     const { results } = await this.execute(["--list"], { passthroughArgs, quiet: true });
-    return results.map(({ id, file, line }) => ({ id, file, line }));
+    return results.map(snapshotItem);
   }
 
   async run(options: RunOptions = {}): Promise<RunOutcome> {
@@ -85,9 +75,7 @@ export class PlaywrightRunner implements TestRunner {
     { passthroughArgs = [], quiet = false, requireAllRepeats = false }: RunOptions,
   ): Promise<RunOutcome> {
     const projectFilters = parseProjectFilters(passthroughArgs);
-    const outputDir = await mkdtemp(
-      path.join(os.tmpdir(), "playwright-leak-finder-"),
-    );
+    const outputDir = await mkdtemp(path.join(os.tmpdir(), "playwright-leak-finder-"));
     const outputFile = path.join(outputDir, "report.json");
     try {
       const { reporterArg, env } = await prepareReporter(this.cwd, outputFile, requireAllRepeats);
@@ -99,47 +87,29 @@ export class PlaywrightRunner implements TestRunner {
         ...controlledArgs,
         ...passthroughArgs,
       ];
-      const outcome = await spawnPlaywright(this.resolveCli(), args, {
-        cwd: this.cwd,
-        env,
-        quiet,
-      });
-      if (outcome.interrupted) {
-        throw new PlaywrightInterruptedError(outcome.signal);
-      }
-      const results = await readReport(outputFile, outcome.exitCode, projectFilters);
-      return { exitCode: outcome.exitCode, results };
+      const exitCode = await spawnPlaywright(this.resolveCli(), args, this.cwd, env, quiet);
+      return { exitCode, results: await readReport(outputFile, exitCode, projectFilters) };
     } finally {
       await rm(outputDir, { recursive: true, force: true });
     }
   }
 
   private resolveCli(): string {
-    if (this.cliPath === undefined) {
-      const require = createRequire(path.join(this.cwd, "package.json"));
-      try {
-        this.cliPath = require.resolve("@playwright/test/cli");
-      } catch {
-        throw new Error(
-          `Could not resolve @playwright/test from ${this.cwd}. ` +
-            "Install it in your project before running the leak finder.",
-        );
-      }
+    try {
+      return this.cliPath ??= createRequire(path.join(this.cwd, "package.json")).resolve("@playwright/test/cli");
+    } catch {
+      throw new Error(
+        `Could not resolve @playwright/test from ${this.cwd}. Install it in your project before running the leak finder.`,
+      );
     }
-    return this.cliPath;
   }
-}
-
-interface PreparedReporter {
-  reporterArg: string;
-  env: NodeJS.ProcessEnv;
 }
 
 async function prepareReporter(
   cwd: string,
   outputFile: string,
   requireAllRepeats: boolean,
-): Promise<PreparedReporter> {
+) {
   // Use the sibling .ts in source checkouts and .mjs in the installed build.
   const moduleFile = fileURLToPath(import.meta.url);
   const extension = path.extname(moduleFile);
@@ -152,9 +122,7 @@ async function prepareReporter(
 
   // Playwright splits --reporter on commas. Prefer the relative path if it
   // avoids the comma; otherwise load a private copy by module name.
-  let reporterArg = reporterPath.includes(",")
-    ? path.relative(cwd, reporterPath)
-    : reporterPath;
+  let reporterArg = reporterPath.includes(",") ? path.relative(cwd, reporterPath) : reporterPath;
   if (reporterArg.includes(",")) {
     const outputDir = path.dirname(outputFile);
     reporterArg = path.basename(outputDir) + extension;
@@ -164,64 +132,28 @@ async function prepareReporter(
   return { reporterArg, env };
 }
 
-const FORCE_KILL_DELAY_MS = 5_000;
-
-interface SpawnPlaywrightOptions {
-  cwd: string;
-  env: NodeJS.ProcessEnv;
-  quiet: boolean;
-}
-
-type ProcessOutcome =
-  | { interrupted: true; signal: NodeJS.Signals }
-  | { interrupted: false; exitCode: number };
-
-function spawnPlaywright(
-  cli: string,
-  args: readonly string[],
-  { cwd, env, quiet }: SpawnPlaywrightOptions,
-): Promise<ProcessOutcome> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [cli, ...args], {
-      cwd,
-      stdio: ["ignore", quiet ? "ignore" : "inherit", "inherit"],
-      env,
-    });
-    // Without this a terminating signal leaves `playwright test` — and its
-    // browsers — running, and skips the temp-report cleanup in execute()'s
-    // finally. Return the signal after the child exits; the CLI re-raises it,
-    // while programmatic consumers receive a typed interruption error.
-    let forwardedSignal: NodeJS.Signals | undefined;
-    let forceKill: NodeJS.Timeout | undefined;
-    const forwardSignal = (signal: NodeJS.Signals): void => {
-      if (forwardedSignal !== undefined) return;
-      forwardedSignal = signal;
-      child.kill(signal);
-      // A child that ignores a signal must not make the parent CLI hang
-      // forever. Give Playwright time to close browsers cleanly first.
-      forceKill = setTimeout(() => child.kill("SIGKILL"), FORCE_KILL_DELAY_MS);
-      forceKill.unref();
-    };
-    const cleanupSignalHandlers = (): void => {
-      process.off("SIGINT", forwardSignal).off("SIGTERM", forwardSignal);
-      if (forceKill !== undefined) {
-        clearTimeout(forceKill);
-      }
-    };
-    process.once("SIGINT", forwardSignal).once("SIGTERM", forwardSignal);
-    child.on("error", (error) => {
-      cleanupSignalHandlers();
-      reject(error);
-    });
-    child.on("close", (code) => {
-      cleanupSignalHandlers();
-      resolve(
-        forwardedSignal !== undefined
-          ? { interrupted: true, signal: forwardedSignal }
-          : { interrupted: false, exitCode: code ?? 1 },
-      );
-    });
+async function spawnPlaywright(cli: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, quiet: boolean) {
+  const child = spawn(process.execPath, [cli, ...args], {
+    cwd, env, stdio: ["ignore", quiet ? "ignore" : "inherit", "inherit"],
   });
+  let forwarded: NodeJS.Signals | undefined;
+  let forceKill: NodeJS.Timeout | undefined;
+  function forward(signal: NodeJS.Signals) {
+    if (forwarded) return;
+    forwarded = signal;
+    child.kill(signal);
+    // Give Playwright time to close browsers, but don't hang on an unresponsive child.
+    forceKill = setTimeout(() => child.kill("SIGKILL"), 5_000).unref();
+  }
+  process.once("SIGINT", forward).once("SIGTERM", forward);
+  try {
+    const [code] = await once(child, "close") as [number | null, NodeJS.Signals | null];
+    if (forwarded) throw new PlaywrightInterruptedError(forwarded);
+    return code ?? 1;
+  } finally {
+    process.off("SIGINT", forward).off("SIGTERM", forward);
+    clearTimeout(forceKill);
+  }
 }
 
 async function readReport(
@@ -240,42 +172,22 @@ async function readReport(
     );
   }
 
-  // Check all projects before filtering: a failed dependency teardown can
-  // explain the exit code without invalidating the selected tests' verdicts.
-  if (exitCode !== 0 && !run.projects.some((project) =>
-    project.results.some((test) => test.status === "failed"),
-  )) {
-    throw new Error(
-      `Playwright exited with code ${exitCode} without a failing test.` +
-        (run.firstError ? `\n${run.firstError}` : ""),
+  const failed = (test: TestResult) => test.status === "failed";
+  // A failed dependency teardown can explain a nonzero exit even when the selected tests passed.
+  if (exitCode !== 0 && !run.projects.some(({ results }) => results.some(failed))) {
+    const reason = run.firstError ? `\n${run.firstError}` : "";
+    throw new Error(`Playwright exited with code ${exitCode} without a failing test.${reason}`);
+  }
+
+  const matches = (name: string) => projectFilters.some((pattern) => pattern.test(name));
+  const selected = projectFilters.length ? run.projects.filter(({ name }) => matches(name)) : run.projects;
+  if (selected.length < run.projects.length && !selected.some((project) => project.scheduled)) {
+    const failures = run.projects.filter(({ name }) => !matches(name)).flatMap(({ name, results }) =>
+      results.filter(failed).map((test) => `  [${name}] ${test.id}`),
     );
-  }
-
-  const selected: ProjectReport[] = [];
-  const dependencies: ProjectReport[] = [];
-  for (const report of run.projects) {
-    if (projectFilters.length === 0 || projectFilters.some((pattern) => pattern.test(report.name))) {
-      selected.push(report);
-    } else {
-      dependencies.push(report);
-    }
-  }
-
-  // A failed setup can prevent every selected test from running. If even
-  // a deliberately skipped test was scheduled, the failure may be a teardown.
-  if (dependencies.length > 0 && !selected.some((report) => report.scheduled)) {
-    const failures: string[] = [];
-    for (const project of dependencies) {
-      for (const test of project.results) {
-        if (test.status === "failed") failures.push(`  [${project.name}] ${test.id}`);
-      }
-    }
-    if (failures.length > 0) {
-      throw new Error(
-        "A Playwright dependency project failed before the selected project could run:\n" +
-          failures.join("\n"),
-      );
-    }
+    if (failures.length) throw new Error(
+      "A Playwright dependency project failed before the selected project could run:\n" + failures.join("\n"),
+    );
   }
 
   if (selected.length > 1) {
