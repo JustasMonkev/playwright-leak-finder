@@ -2,45 +2,15 @@ import type { RunOptions } from "./playwright";
 
 // Letting a forwarded flag override one of these would invalidate the search.
 const RESERVED_ARGS = [
-  "--reporter",
-  "--workers",
-  "-j",
-  "--max-failures",
-  "-x",
-  "--list",
-  "--retries",
-  "--shard",
-  "--repeat-each",
-  "--last-failed",
-  "--last-failed-file",
-  "--ui",
-  "--ui-host",
-  "--ui-port",
-  "--debug",
-] as const;
+  "--reporter", "--workers", "-j", "--max-failures", "-x", "--list", "--retries", "--shard",
+  "--repeat-each", "--last-failed", "--last-failed-file", "--ui", "--ui-host", "--ui-port", "--debug",
+];
 
 // Unlike boolean flags, these may consume one argument. --project takes several.
 const VALUE_TAKING_ARGS = new Set([
-  "--add-reporter",
-  "--browser",
-  "-c",
-  "--config",
-  "--global-timeout",
-  "-g",
-  "--grep",
-  "-G",
-  "--grep-invert",
-  "--only-changed",
-  "--output",
-  "--run-agents",
-  "--test-list",
-  "--test-list-invert",
-  "--timeout",
-  "--trace",
-  "--tsconfig",
-  "-u",
-  "--update-snapshots",
-  "--update-source-method",
+  "--add-reporter", "--browser", "-c", "--config", "--global-timeout", "-g", "--grep", "-G", "--grep-invert",
+  "--only-changed", "--output", "--run-agents", "--test-list", "--test-list-invert", "--timeout", "--trace",
+  "--tsconfig", "-u", "--update-snapshots", "--update-source-method",
 ]);
 
 export function parseProjectFilters(args: readonly string[]): RegExp[] {
@@ -111,12 +81,9 @@ export function buildRunArgs(options: RunOptions): string[] {
 }
 
 function isReservedArg(arg: string): boolean {
-  // Short flags carry their value attached (`-j2`) or clustered (`-xj2`).
-  return RESERVED_ARGS.some((flag) =>
-    flag.length === 2
-      ? arg.startsWith(flag)
-      : arg === flag || arg.startsWith(`${flag}=`),
-  );
+  // Short flags can be attached or clustered (-j2, -xj2); long flags take =value.
+  const flag = arg.startsWith("--") ? arg.split("=", 1)[0]! : arg.slice(0, 2);
+  return RESERVED_ARGS.includes(flag);
 }
 
 function projectPattern(name: string): RegExp {

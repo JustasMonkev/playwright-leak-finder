@@ -9,6 +9,10 @@ export interface SuiteItem {
   line: number;
 }
 
+export function snapshotItem({ id, file, line }: SuiteItem): SuiteItem {
+  return { id, file, line };
+}
+
 export interface LeakFinderState {
   /** Sequence of "a"/"b" partition choices taken so far. */
   steps: string;
@@ -81,74 +85,34 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
 }
 
-function isPositiveLineNumber(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
-}
-
 function isSuiteItem(value: unknown): value is SuiteItem {
-  if (!isRecord(value)) {
-    return false;
-  }
-  return (
-    isNonEmptyString(value.id) &&
-    isNonEmptyString(value.file) &&
-    isPositiveLineNumber(value.line)
-  );
+  return isRecord(value) && isNonEmptyString(value.id) && isNonEmptyString(value.file) &&
+    typeof value.line === "number" && Number.isSafeInteger(value.line) && value.line > 0;
 }
 
 function parseState(value: unknown): LeakFinderState | null {
-  if (!isRecord(value)) {
-    return null;
-  }
-  const state = parseBisectionState(value);
-  if (!state || value.singletonIndex === undefined) return state;
+  if (!isRecord(value)) return null;
+  const { steps, target, items, playwrightArgs, singletonIndex } = value;
+  if (typeof steps !== "string" || !isValidSteps(steps) || !Array.isArray(items) ||
+      !items.every(isSuiteItem) || (target !== null && !isNonEmptyString(target))) return null;
 
-  const index = value.singletonIndex;
-  if (typeof index !== "number" || !Number.isSafeInteger(index) ||
-      index < 0 || index > state.items.findIndex((item) => item.id === state.target)) {
-    return null;
-  }
-  return { ...state, singletonIndex: index };
-}
+  const targetIndex = items.findIndex((item) => item.id === target);
+  // Legacy active searches can have an empty snapshot; idle searches cannot carry progress.
+  if (target === null) {
+    if (steps !== "" || items.length > 0) return null;
+  } else if (steps === "" || (items.length > 0 && targetIndex < 0)) return null;
 
-function parseBisectionState(value: Record<string, unknown>): LeakFinderState | null {
-  const { steps, target, items } = value;
-  if (
-    typeof steps !== "string" ||
-    !isValidSteps(steps) ||
-    (target !== null && typeof target !== "string") ||
-    !Array.isArray(items) ||
-    !items.every(isSuiteItem)
-  ) {
-    return null;
-  }
-  if (!hasConsistentSearchState(steps, target, items)) {
-    return null;
-  }
-  const { playwrightArgs } = value;
-  if (playwrightArgs !== undefined && (
-    !Array.isArray(playwrightArgs) || !playwrightArgs.every((arg) => typeof arg === "string")
-  )) return null;
   const state: LeakFinderState = { steps, target, items };
   if (value.isolationVerified === true) state.isolationVerified = true;
   if (value.allIsolatedRepeatsVerified === true) state.allIsolatedRepeatsVerified = true;
-  if (playwrightArgs !== undefined) state.playwrightArgs = playwrightArgs;
+  if (playwrightArgs !== undefined) {
+    if (!Array.isArray(playwrightArgs) || !playwrightArgs.every((arg) => typeof arg === "string")) return null;
+    state.playwrightArgs = playwrightArgs;
+  }
+  if (singletonIndex !== undefined) {
+    if (typeof singletonIndex !== "number" || !Number.isSafeInteger(singletonIndex) ||
+        singletonIndex < 0 || singletonIndex > targetIndex) return null;
+    state.singletonIndex = singletonIndex;
+  }
   return state;
-}
-
-function hasConsistentSearchState(
-  steps: string,
-  target: string | null,
-  items: readonly SuiteItem[],
-): boolean {
-  if (target === null) {
-    // An idle state cannot carry leftover bisection steps or a suite snapshot.
-    return steps.length === 0 && items.length === 0;
-  }
-  if (target.length === 0 || steps.length === 0) {
-    return false;
-  }
-  // Empty snapshots are accepted for state files written by versions that
-  // predate persisted suite items; the runner will collect them once.
-  return items.length === 0 || items.some((item) => item.id === target);
 }

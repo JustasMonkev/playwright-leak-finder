@@ -30,7 +30,8 @@ export default class LeakFinderReporter implements Reporter {
 
   onBegin(config: FullConfig, suite: Suite): void {
     this.rootDir = config.rootDir;
-    this.mayRepeat = mayEmitRepeatedDeclarations(config);
+    const names = new Set(config.projects.map((project) => project.name));
+    this.mayRepeat = names.size < config.projects.length || config.projects.some((project) => project.repeatEach > 1);
     this.collected = suite.allTests();
   }
 
@@ -50,65 +51,35 @@ export default class LeakFinderReporter implements Reporter {
     // A Set retains first-start order. Tests that never started (all tests
     // during --list) follow in collection order.
     for (const test of this.collected) this.started.add(test);
-    const report: RunReport = {
-      projects: this.buildProjectReports(this.started),
-      firstError: this.firstError,
-    };
-    await writeFile(process.env.PLAYWRIGHT_LEAK_FINDER_REPORT!, JSON.stringify(report));
-  }
-
-  private buildProjectReports(tests: Set<TestCase>): ProjectReport[] {
-    const reportsByProject = new Map<string, ProjectReport>();
+    const projects = new Map<string, ProjectReport>();
     const repeats = this.mayRepeat ? new Map<string, TestResult>() : undefined;
     const requireAllRepeats = process.env.PLAYWRIGHT_LEAK_FINDER_REQUIRE_ALL_REPEATS === "1";
-    for (const test of tests) {
-      const report = getOrCreateProjectReport(reportsByProject, test.parent.project()?.name ?? "");
+    for (const test of this.started) {
+      const name = test.parent.project()?.name ?? "";
+      let report = projects.get(name);
+      if (!report) {
+        report = { name, scheduled: false, results: [] };
+        projects.set(name, report);
+      }
       // A skipped test can still distinguish a scheduled project from a blocked one.
       report.scheduled ||= test.results.length > 0;
-      const result = this.toTestResult(test);
+      const status = OUTCOME_STATUS[test.outcome()];
+      const file = path.relative(this.rootDir, test.location.file).split(path.sep).join("/");
+      const result = { id: formatTestId(file, test), file, line: test.location.line, status };
       if (repeats) {
         const key = declarationKey(test);
         const previous = repeats.get(key);
         if (previous) {
-          previous.status = mergeRepeatedStatus(previous.status, result.status, requireAllRepeats);
+          previous.status = mergeRepeatedStatus(previous.status, status, requireAllRepeats);
           continue;
         }
         repeats.set(key, result);
       }
       report.results.push(result);
     }
-
-    return [...reportsByProject.values()];
+    const report: RunReport = { projects: [...projects.values()], firstError: this.firstError };
+    await writeFile(process.env.PLAYWRIGHT_LEAK_FINDER_REPORT!, JSON.stringify(report));
   }
-
-  private toTestResult(test: TestCase): TestResult {
-    const file = path.relative(this.rootDir, test.location.file).split(path.sep).join("/");
-    return {
-      id: formatTestId(file, test),
-      file,
-      line: test.location.line,
-      status: OUTCOME_STATUS[test.outcome()],
-    };
-  }
-}
-
-function mayEmitRepeatedDeclarations(config: FullConfig): boolean {
-  if (config.projects.some((project) => project.repeatEach > 1)) return true;
-  // Differently configured projects can share a name and thus a report.
-  const names = new Set(config.projects.map((project) => project.name));
-  return names.size < config.projects.length;
-}
-
-function getOrCreateProjectReport(
-  reports: Map<string, ProjectReport>,
-  name: string,
-): ProjectReport {
-  let report = reports.get(name);
-  if (!report) {
-    report = { name, scheduled: false, results: [] };
-    reports.set(name, report);
-  }
-  return report;
 }
 
 function declarationKey(test: TestCase): string {

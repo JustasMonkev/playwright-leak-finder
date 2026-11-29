@@ -8,25 +8,17 @@ export interface CliOptions {
   playwrightArgs: string[];
 }
 
-const COMMANDS: ReadonlyMap<string, Command> = new Map([
-  ["--reset", "reset"],
-  ["--status", "status"],
-  ["--help", "help"],
-  ["-h", "help"],
-]);
-
 export function parseCliArgs(argv: readonly string[]): CliOptions {
   let command: Command = "run";
   let auto = false;
   const playwrightArgs: string[] = [];
   for (const arg of argv) {
-    const matched = COMMANDS.get(arg);
-    if (matched) {
-      command = matched;
-    } else if (arg === "--auto") {
-      auto = true;
-    } else {
-      playwrightArgs.push(arg);
+    switch (arg) {
+      case "--help": case "-h": command = "help"; break;
+      case "--status": command = "status"; break;
+      case "--reset": command = "reset"; break;
+      case "--auto": auto = true; break;
+      default: playwrightArgs.push(arg);
     }
   }
   return { command, auto, playwrightArgs };
