@@ -108,15 +108,15 @@ describe("packed package in a real Playwright consumer", () => {
     );
   });
 
-  it("uses exact source locations after collection from the installed API", { timeout: 120_000 }, async () => {
+  it("uses exact source locations from the installed API", { timeout: 120_000 }, async () => {
     const script = [
       'import { PlaywrightRunner } from "playwright-leak-finder";',
       "const runner = new PlaywrightRunner();",
       'const args = ["--config", "playwright.config.ts", "--project", "isolated", "--grep", "serial user workflow"];',
-      "const items = await runner.list(args);",
-      'const selected = items.filter((item) => /leaks selected state|reports a clean state/.test(item.id));',
+      "const initial = await runner.run({ stopOnFirstFailure: true, passthroughArgs: args, quiet: true });",
+      'const selected = initial.results.filter((item) => /leaks selected state|reports a clean state/.test(item.id));',
       "const outcome = await runner.run({ locations: selected, passthroughArgs: args, quiet: true });",
-      "console.log(JSON.stringify({ items, outcome }));",
+      "console.log(JSON.stringify({ items: initial.results, outcome }));",
     ].join("\n");
     const result = await command(process.execPath, ["--input-type=module", "--eval", script], consumerDir);
 

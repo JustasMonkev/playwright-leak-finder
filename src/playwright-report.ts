@@ -48,8 +48,7 @@ export default class LeakFinderReporter implements Reporter {
   }
 
   async onEnd(): Promise<void> {
-    // A Set retains first-start order. Tests that never started (all tests
-    // during --list) follow in collection order.
+    // A Set retains first-start order. Unstarted tests follow in collection order.
     for (const test of this.collected) this.started.add(test);
     const projects = new Map<string, ProjectReport>();
     const repeats = this.mayRepeat ? new Map<string, TestResult>() : undefined;
