@@ -24,14 +24,11 @@ const OUTCOME_STATUS: Record<ReturnType<TestCase["outcome"]>, TestStatus> = {
 export default class LeakFinderReporter implements Reporter {
   private rootDir = "";
   private firstError: string | null = null;
-  private mayRepeat = false;
   private collected: TestCase[] = [];
   private readonly started = new Set<TestCase>();
 
   onBegin(config: FullConfig, suite: Suite): void {
     this.rootDir = config.rootDir;
-    const names = new Set(config.projects.map((project) => project.name));
-    this.mayRepeat = names.size < config.projects.length || config.projects.some((project) => project.repeatEach > 1);
     this.collected = suite.allTests();
   }
 
@@ -51,56 +48,39 @@ export default class LeakFinderReporter implements Reporter {
     // A Set retains first-start order. Unstarted tests follow in collection order.
     for (const test of this.collected) this.started.add(test);
     const projects = new Map<string, ProjectReport>();
-    const repeats = this.mayRepeat ? new Map<string, TestResult>() : undefined;
+    const repeats = new Map<string, TestResult>();
     const requireAllRepeats = process.env.PLAYWRIGHT_LEAK_FINDER_REQUIRE_ALL_REPEATS === "1";
     for (const test of this.started) {
       const name = test.parent.project()?.name ?? "";
-      let report = projects.get(name);
-      if (!report) {
-        report = { name, scheduled: false, results: [] };
-        projects.set(name, report);
-      }
+      const report = projects.get(name) ?? { name, scheduled: false, results: [] };
+      projects.set(name, report);
       // A skipped test can still distinguish a scheduled project from a blocked one.
       report.scheduled ||= test.results.length > 0;
       const status = OUTCOME_STATUS[test.outcome()];
-      const file = path.relative(this.rootDir, test.location.file).split(path.sep).join("/");
-      const result = { id: formatTestId(file, test), file, line: test.location.line, status };
-      if (repeats) {
-        const key = declarationKey(test);
-        const previous = repeats.get(key);
-        if (previous) {
-          previous.status = mergeRepeatedStatus(previous.status, status, requireAllRepeats);
-          continue;
+      // Repeats (repeatEach, duplicate project names) share a declaration. The display ID
+      // flattens title components with " › ", which is also legal in titles, so key on the
+      // structured title path and source location instead.
+      const { file: absolute, line, column } = test.location;
+      const key = JSON.stringify([test.titlePath(), absolute, line, column]);
+      const previous = repeats.get(key);
+      if (previous) {
+        if (previous.status !== status) {
+          // One repeat passed and another skipped. A positive isolation check needs both.
+          const either = previous.status === "failed" || status === "failed";
+          previous.status = either ? "failed" : requireAllRepeats ? "skipped" : "passed";
         }
-        repeats.set(key, result);
+        continue;
       }
+      // titlePath() omits anonymous describes. Walk ancestor describe suites so
+      // empty titles keep their slot and match snapshots from the former JSON adapter.
+      const titles = [test.title];
+      for (let suite = test.parent; suite.parent?.location; suite = suite.parent) titles.push(suite.title);
+      const file = path.relative(this.rootDir, absolute).split(path.sep).join("/");
+      const result = { id: [file, ...titles.reverse()].join(" › "), file, line, status };
+      repeats.set(key, result);
       report.results.push(result);
     }
     const report: RunReport = { projects: [...projects.values()], firstError: this.firstError };
     await writeFile(process.env.PLAYWRIGHT_LEAK_FINDER_REPORT!, JSON.stringify(report));
   }
-}
-
-function declarationKey(test: TestCase): string {
-  // The display ID flattens title components with " › ", which is also legal
-  // in titles. Key on the structured title path and source location instead.
-  const { file, line, column } = test.location;
-  return JSON.stringify([test.titlePath(), file, line, column]);
-}
-
-function mergeRepeatedStatus(previous: TestStatus, next: TestStatus, requireAllRepeats: boolean): TestStatus {
-  if (previous === next) return previous;
-  if (previous === "failed" || next === "failed") return "failed";
-  // One repeat passed and another skipped. A positive isolation check needs both.
-  return requireAllRepeats ? "skipped" : "passed";
-}
-
-function formatTestId(file: string, test: TestCase): string {
-  // titlePath() omits anonymous describes. Walk ancestor describe suites so
-  // empty titles keep their slot and match snapshots from the former JSON adapter.
-  const titles = [test.title];
-  for (let suite = test.parent; suite.parent?.location; suite = suite.parent) {
-    titles.push(suite.title);
-  }
-  return [file, ...titles.reverse()].join(" › ");
 }

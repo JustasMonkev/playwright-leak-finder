@@ -65,7 +65,7 @@ export class LeakFinder {
       .map(({ id, file, line }) => ({ id, file, line }));
     await this.store.save({
       target: failure.id,
-      playwrightArgs: [...args],
+      playwrightArgs: args,
       items,
       start: 0,
       end: failureIndex,
@@ -174,33 +174,23 @@ export class LeakFinder {
 
     // A passing group can mask a leaking member. If the binary path ends
     // without a witness, check the singletons it never replayed on their own.
-    const checked = runEnd - runStart === 1 ? [...(state.checked ?? []), runStart] : state.checked;
-    if (runEnd === state.end) {
-      const next = nextUnchecked(0, targetIndex, checked);
-      await this.store.save({
-        ...state,
-        start: runEnd,
-        end: state.end,
-        scanIndex: next,
-        ...(checked ? { checked } : {}),
-      });
-      if (next >= targetIndex) return noSingleLeak();
+    const passed: LeakFinderState = { ...state, start: runEnd };
+    if (runEnd - runStart === 1) passed.checked = [...(state.checked ?? []), runStart];
+    if (runEnd < state.end) {
+      await this.store.save(passed);
       return progress([
-        "Bisection exhausted its path; another test could have masked a leak in a passing group.",
-        `Next individual replay: ${state.items[next]!.id}`,
+        "We reached the target and nothing failed. Let's bisect the other half.",
+        `Suspects remaining: ${state.end - runEnd}`,
+        `Current target is: ${state.target}`,
       ]);
     }
 
-    await this.store.save({
-      ...state,
-      start: runEnd,
-      end: state.end,
-      ...(checked ? { checked } : {}),
-    });
+    const next = nextUnchecked(0, targetIndex, passed.checked);
+    await this.store.save({ ...passed, scanIndex: next });
+    if (next >= targetIndex) return noSingleLeak();
     return progress([
-      "We reached the target and nothing failed. Let's bisect the other half.",
-      `Suspects remaining: ${state.end - runEnd}`,
-      `Current target is: ${state.target}`,
+      "Bisection exhausted its path; another test could have masked a leak in a passing group.",
+      `Next individual replay: ${state.items[next]!.id}`,
     ]);
   }
 }
