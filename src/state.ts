@@ -1,41 +1,31 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { isValidSteps } from "./bizect";
 
-export interface SuiteItem {
+export interface TestItem {
   id: string;
   file: string;
   line: number;
 }
 
-export function snapshotItem({ id, file, line }: SuiteItem): SuiteItem {
-  return { id, file, line };
-}
-
 export interface LeakFinderState {
-  /** Sequence of "a"/"b" partition choices taken so far. */
-  steps: string;
-  /** Next predecessor to replay; the target index means all predecessors were checked. */
-  singletonIndex?: number;
-  /** Absent in saved searches that predate mandatory verification of the isolated target. */
-  isolationVerified?: true;
-  /** Older isolation checks could count a pass and a skip together as a pass. */
-  allIsolatedRepeatsVerified?: true;
-  /** Forwarded arguments for which the isolation result was observed. Absent in older searches. */
-  playwrightArgs?: string[];
-  /** Id of the failing test whose leak we are hunting, if any. */
-  target: string | null;
-  /** Ordered snapshot of the collected suite, taken on the first run. */
-  items: SuiteItem[];
-}
-
-export function emptyState(): LeakFinderState {
-  return { steps: "", target: null, items: [] };
+  /** Id of the failing test whose leak we are hunting. */
+  target: string;
+  /** Forwarded Playwright arguments for which this search was captured. */
+  playwrightArgs: string[];
+  /** Ordered snapshot of the suspects followed by the target as the last item. */
+  items: TestItem[];
+  /** Active suspect range [start, end). When start === end, scanning singletons from scanIndex. */
+  start: number;
+  end: number;
+  /** Next predecessor index to replay in fallback scan; items.length - 1 means finished. */
+  scanIndex?: number;
+  /** Suspect indices already verified individually during bisection. */
+  checked?: number[];
 }
 
 export interface StateStore {
-  load(): Promise<LeakFinderState>;
+  load(): Promise<LeakFinderState | null>;
   save(state: LeakFinderState): Promise<void>;
   clear(): Promise<void>;
 }
@@ -50,13 +40,12 @@ export class FileStateStore implements StateStore {
     this.file = path.resolve(directory, "state.json");
   }
 
-  async load(): Promise<LeakFinderState> {
+  async load(): Promise<LeakFinderState | null> {
     try {
       const raw: unknown = JSON.parse(await readFile(this.file, "utf8"));
-      return parseState(raw) ?? emptyState();
+      return parseState(raw);
     } catch {
-      // A missing or corrupt file simply starts a fresh search.
-      return emptyState();
+      return null;
     }
   }
 
@@ -85,34 +74,36 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
 }
 
-function isSuiteItem(value: unknown): value is SuiteItem {
+function isIntInRange(value: unknown, min: number, max: number): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
+}
+
+function isTestItem(value: unknown): value is TestItem {
   return isRecord(value) && isNonEmptyString(value.id) && isNonEmptyString(value.file) &&
     typeof value.line === "number" && Number.isSafeInteger(value.line) && value.line > 0;
 }
 
 function parseState(value: unknown): LeakFinderState | null {
   if (!isRecord(value)) return null;
-  const { steps, target, items, playwrightArgs, singletonIndex } = value;
-  if (typeof steps !== "string" || !isValidSteps(steps) || !Array.isArray(items) ||
-      !items.every(isSuiteItem) || (target !== null && !isNonEmptyString(target))) return null;
+  const { target, playwrightArgs, items, start, end, scanIndex, checked } = value;
+  if (!isNonEmptyString(target) ||
+      !Array.isArray(playwrightArgs) || !playwrightArgs.every((arg) => typeof arg === "string") ||
+      !Array.isArray(items) || items.length < 2 || !items.every(isTestItem) ||
+      items.at(-1)!.id !== target) return null;
 
-  const targetIndex = items.findIndex((item) => item.id === target);
-  // Legacy active searches can have an empty snapshot; idle searches cannot carry progress.
-  if (target === null) {
-    if (steps !== "" || items.length > 0) return null;
-  } else if (steps === "" || (items.length > 0 && targetIndex < 0)) return null;
+  const targetIndex = items.length - 1;
+  if (!isIntInRange(start, 0, targetIndex) || !isIntInRange(end, start, targetIndex)) return null;
 
-  const state: LeakFinderState = { steps, target, items };
-  if (value.isolationVerified === true) state.isolationVerified = true;
-  if (value.allIsolatedRepeatsVerified === true) state.allIsolatedRepeatsVerified = true;
-  if (playwrightArgs !== undefined) {
-    if (!Array.isArray(playwrightArgs) || !playwrightArgs.every((arg) => typeof arg === "string")) return null;
-    state.playwrightArgs = playwrightArgs;
+  const state: LeakFinderState = { target, playwrightArgs, items, start, end };
+  if (scanIndex !== undefined) {
+    if (start !== end || !isIntInRange(scanIndex, 0, targetIndex)) return null;
+    state.scanIndex = scanIndex;
+  } else if (start === end) {
+    return null;
   }
-  if (singletonIndex !== undefined) {
-    if (typeof singletonIndex !== "number" || !Number.isSafeInteger(singletonIndex) ||
-        singletonIndex < 0 || singletonIndex > targetIndex) return null;
-    state.singletonIndex = singletonIndex;
+  if (checked !== undefined) {
+    if (!Array.isArray(checked) || !checked.every((i) => isIntInRange(i, 0, targetIndex - 1))) return null;
+    state.checked = checked;
   }
   return state;
 }

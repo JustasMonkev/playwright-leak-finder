@@ -7,9 +7,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildRunArgs, parseProjectFilters } from "./playwright-options";
 import type { RunReport } from "./playwright-report";
-import { snapshotItem, type SuiteItem } from "./state";
+import type { TestItem } from "./state";
 
-export interface TestItem extends SuiteItem {}
 export type TestStatus = "passed" | "failed" | "skipped";
 
 export interface TestResult extends TestItem {
@@ -44,7 +43,6 @@ export class PlaywrightInterruptedError extends Error {
 
 /** The subset of Playwright the leak finder needs, kept small for testability. */
 export interface TestRunner {
-  list(passthroughArgs?: string[]): Promise<TestItem[]>;
   run(options?: RunOptions): Promise<RunOutcome>;
 }
 
@@ -61,19 +59,8 @@ export class PlaywrightRunner implements TestRunner {
     this.cwd = path.resolve(options.cwd ?? process.cwd());
   }
 
-  async list(passthroughArgs: string[] = []): Promise<TestItem[]> {
-    const { results } = await this.execute(["--list"], { passthroughArgs, quiet: true });
-    return results.map(snapshotItem);
-  }
-
   async run(options: RunOptions = {}): Promise<RunOutcome> {
-    return this.execute(buildRunArgs(options), options);
-  }
-
-  private async execute(
-    controlledArgs: readonly string[],
-    { passthroughArgs = [], quiet = false, requireAllRepeats = false }: RunOptions,
-  ): Promise<RunOutcome> {
+    const { passthroughArgs = [], quiet = false, requireAllRepeats = false } = options;
     const projectFilters = parseProjectFilters(passthroughArgs);
     const outputDir = await mkdtemp(path.join(os.tmpdir(), "playwright-leak-finder-"));
     const outputFile = path.join(outputDir, "report.json");
@@ -84,7 +71,7 @@ export class PlaywrightRunner implements TestRunner {
         // An empty selection is a search outcome, not a Playwright run error.
         "--pass-with-no-tests",
         `--reporter=${quiet ? "" : "list,"}${reporterArg}`,
-        ...controlledArgs,
+        ...buildRunArgs(options),
         ...passthroughArgs,
       ];
       const exitCode = await spawnPlaywright(this.resolveCli(), args, this.cwd, env, quiet);
@@ -163,7 +150,6 @@ async function readReport(
 ): Promise<TestResult[]> {
   let run: RunReport;
   try {
-    // The parent and its private reporter ship together.
     run = JSON.parse(await readFile(file, "utf8")) as RunReport;
   } catch (cause) {
     throw new Error(
@@ -185,9 +171,11 @@ async function readReport(
     const failures = run.projects.filter(({ name }) => !matches(name)).flatMap(({ name, results }) =>
       results.filter(failed).map((test) => `  [${name}] ${test.id}`),
     );
-    if (failures.length) throw new Error(
-      "A Playwright dependency project failed before the selected project could run:\n" + failures.join("\n"),
-    );
+    if (failures.length) {
+      throw new Error(
+        "A Playwright dependency project failed before the selected project could run:\n" + failures.join("\n"),
+      );
+    }
   }
 
   if (selected.length > 1) {

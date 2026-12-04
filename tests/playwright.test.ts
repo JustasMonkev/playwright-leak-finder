@@ -8,34 +8,47 @@ const runner = new PlaywrightRunner({ cwd: os.tmpdir() });
 
 describe("forwarded argument validation", () => {
   it.each([
-    "--workers=2",
-    "--workers",
-    "-j",
-    "-j2",
-    "-xj2",
-    "--reporter=list",
-    "--reporter",
-    "--max-failures=3",
-    "-x",
-    "--list",
-    "--retries=1",
-    "--shard=1/2",
-    "--repeat-each=3",
-    "--last-failed",
-    "--last-failed-file=.last-run.json",
-    "--ui",
-    "--ui-host=127.0.0.1",
-    "--ui-port=9323",
-    "--debug",
-  ])("rejects %s, which would override what the search controls", async (arg) => {
-    await expect(runner.run({ passthroughArgs: [arg] })).rejects.toThrow(
+    ["--workers=2"],
+    ["--workers", "2"],
+    ["-j", "2"],
+    ["-j2"],
+    ["-xj2"],
+    ["--reporter=list"],
+    ["--reporter", "json"],
+    ["--max-failures=3"],
+    ["--max-failures", "1"],
+    ["-x"],
+    ["--list"],
+    ["--retries=1"],
+    ["--shard=1/2"],
+    ["--repeat-each=3"],
+    ["--last-failed"],
+    ["--last-failed-file=.last-run.json"],
+    ["--last-failed-file", ".last-run.json"],
+    ["--ui"],
+    ["--ui-host=127.0.0.1"],
+    ["--ui-host", "127.0.0.1"],
+    ["--ui-port=9323"],
+    ["--ui-port", "9323"],
+    ["--debug"],
+  ])("rejects reserved argument %j", async (...args) => {
+    await expect(runner.run({ passthroughArgs: args })).rejects.toThrow(
       /leak finder controls/,
     );
-    await expect(runner.list([arg])).rejects.toThrow(/leak finder controls/);
   });
 
-  it("rejects a positional filter, which would widen each step", async () => {
-    await expect(runner.run({ passthroughArgs: ["demo.spec.ts"] })).rejects.toThrow(
+  it.each([
+    ["demo.spec.ts"],
+    ["--fail-on-flaky-tests", "demo.spec.ts"],
+    ["--forbid-only", "demo.spec.ts"],
+    ["--fully-parallel", "demo.spec.ts"],
+    ["--headed", "demo.spec.ts"],
+    ["--ignore-snapshots", "demo.spec.ts"],
+    ["--no-deps", "demo.spec.ts"],
+    ["--pass-with-no-tests", "demo.spec.ts"],
+    ["--quiet", "demo.spec.ts"],
+  ])("rejects positional filter in %j", async (...args) => {
+    await expect(runner.run({ passthroughArgs: args })).rejects.toThrow(
       /widening every step/,
     );
   });
@@ -46,8 +59,7 @@ describe("forwarded argument validation", () => {
     ["--grep", "test3"],
     ["--project", "chromium"],
     ["--headed"],
-  ])("accepts %s without mistaking option values for positional filters", (...args) => {
-    // Resolution of @playwright/test is what fails next, not the arg check.
+  ])("accepts %j without mistaking option values for positional filters", (...args) => {
     return expect(runner.run({ passthroughArgs: args })).rejects.toThrow(
       "Could not resolve @playwright/test",
     );
