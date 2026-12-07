@@ -15,14 +15,9 @@ test("writer", () => { shared.push("dirty"); });
 test("target", () => { expect(shared).toEqual([]); });`;
 
 describe("CLI end-to-end", () => {
-  async function leakyFixture(): Promise<string> {
+  it("finds the leak in one --auto run and preserves state until --reset", { timeout: 180_000 }, async () => {
     const dir = await createProject();
     await cp(path.join(repoRoot, "tests", "fixtures", "leaky-suite"), dir, { recursive: true });
-    return dir;
-  }
-
-  it("finds the leak in one --auto run and preserves state until --reset", { timeout: 180_000 }, async () => {
-    const dir = await leakyFixture();
 
     const result = await runCli(dir, "--auto", "--config", "playwright.config.ts");
 

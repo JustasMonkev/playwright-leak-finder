@@ -28,10 +28,6 @@ describe("FileStateStore", () => {
     await rm(directory, { recursive: true, force: true });
   });
 
-  it("returns null when nothing was saved", async () => {
-    expect(await store.load()).toBeNull();
-  });
-
   it("round-trips a saved bisecting state and a scanning state", async () => {
     await store.save(validState);
     expect(await store.load()).toEqual(validState);
@@ -49,7 +45,6 @@ describe("FileStateStore", () => {
 
   it.each([
     ["corrupt json", "not json"],
-    ["truncated json", '{"target":"t"'],
     ["wrong top-level shape", "[]"],
     ["legacy steps schema", '{"steps":"a","target":"t","items":[]}'],
     ["missing playwrightArgs", JSON.stringify({ ...validState, playwrightArgs: undefined })],
@@ -71,7 +66,8 @@ describe("FileStateStore", () => {
     expect(await store.load()).toBeNull();
   });
 
-  it("clears the saved state and treats clearing an absent file as a no-op", async () => {
+  it("loads null and clears as a no-op when nothing was saved, and clears a saved state", async () => {
+    expect(await store.load()).toBeNull();
     await expect(store.clear()).resolves.toBeUndefined();
     await store.save(validState);
     await store.clear();

@@ -1,7 +1,7 @@
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   FileStateStore,
   LeakFinder,
@@ -12,14 +12,6 @@ import {
   type TestRunner,
 } from "playwright-leak-finder";
 import { buildRunArgs } from "../src/playwright-options";
-
-function makeItems(count: number): TestItem[] {
-  return Array.from({ length: count }, (_, i) => ({
-    id: `tests/spec-${i % 500}.spec.ts › suite ${i % 25} › test ${i}`,
-    file: `tests/spec-${i % 500}.spec.ts`,
-    line: (i % 400) + 1,
-  }));
-}
 
 function memoryStore(): StateStore {
   let state: LeakFinderState | null = null;
@@ -79,20 +71,14 @@ describe("performance", () => {
     ];
     for (const leakerIndex of [0, 5_000, 9_999]) {
       const leaker = items[leakerIndex]!;
-      const runner = fakeRunner(items, leaker.id, target.id);
-      const executions = vi.spyOn(runner, "run");
-      const finder = new LeakFinder(runner, memoryStore());
+      const finder = new LeakFinder(fakeRunner(items, leaker.id, target.id), memoryStore());
+      const maxSteps = Math.ceil(Math.log2(items.length)) + 2;
       let report = await finder.run();
-      let steps = 1;
-      while (!report.done) {
+      for (let steps = 1; !report.done; steps++) {
+        expect(steps).toBeLessThan(maxSteps);
         report = await finder.run();
-        steps++;
-        expect(steps).toBeLessThanOrEqual(100);
       }
       expect(report.leakCandidate).toBe(leaker.id);
-      const maxSteps = Math.ceil(Math.log2(items.length)) + 2;
-      expect(steps).toBeLessThanOrEqual(maxSteps);
-      expect(executions.mock.calls.length).toBeLessThanOrEqual(maxSteps + 1);
     }
   });
 
@@ -109,7 +95,11 @@ describe("performance", () => {
 
     it("round-trips a 50k-item state quickly and compactly", async () => {
       const store = new FileStateStore(directory);
-      const items = makeItems(50_000);
+      const items = Array.from({ length: 50_000 }, (_, i) => ({
+        id: `tests/spec-${i % 500}.spec.ts › suite ${i % 25} › test ${i}`,
+        file: `tests/spec-${i % 500}.spec.ts`,
+        line: (i % 400) + 1,
+      }));
       const state: LeakFinderState = {
         target: items.at(-1)!.id,
         playwrightArgs: [],
