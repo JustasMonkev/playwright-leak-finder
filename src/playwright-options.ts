@@ -18,7 +18,9 @@ const MAX_FILTER_LENGTH = 2_048;
 
 /** Reject forwarded arguments that would break the search; return the `--project` patterns among the rest. */
 export function parseForwardedArgs(args: readonly string[]): RegExp[] {
-  const reserved = args.find(isReservedArg);
+  // Short flags can be attached or clustered (-j2, -xj2); long flags take =value.
+  const reserved = args.find((arg) =>
+    RESERVED_ARGS.includes(arg.startsWith("--") ? arg.split("=", 1)[0]! : arg.slice(0, 2)));
   if (reserved !== undefined) {
     throw new Error(
       `Cannot forward ${reserved} to \`playwright test\`: the leak finder ` +
@@ -45,7 +47,7 @@ export function parseForwardedArgs(args: readonly string[]): RegExp[] {
       );
     }
   }
-  return projects.map(projectPattern);
+  return projects.map((name) => new RegExp(`^${name.split("*").map(escapeRegex).join(".*")}$`, "iu"));
 }
 
 export function buildRunArgs(options: RunOptions): string[] {
@@ -92,17 +94,6 @@ function* boundedGroups(patterns: readonly string[]): Generator<string[]> {
     length += pattern.length + 1;
   }
   if (group.length) yield group;
-}
-
-function isReservedArg(arg: string): boolean {
-  // Short flags can be attached or clustered (-j2, -xj2); long flags take =value.
-  const flag = arg.startsWith("--") ? arg.split("=", 1)[0]! : arg.slice(0, 2);
-  return RESERVED_ARGS.includes(flag);
-}
-
-function projectPattern(name: string): RegExp {
-  const pattern = name.split("*").map(escapeRegex).join(".*");
-  return new RegExp(`^${pattern}$`, "iu");
 }
 
 function locationFilter(patterns: string[], line: number): string {

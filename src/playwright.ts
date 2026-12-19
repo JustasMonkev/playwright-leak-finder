@@ -53,7 +53,6 @@ export interface TestRunner {
  */
 export class PlaywrightRunner implements TestRunner {
   private readonly cwd: string;
-  private cliPath: string | undefined;
 
   constructor(options: { cwd?: string } = {}) {
     this.cwd = path.resolve(options.cwd ?? process.cwd());
@@ -83,7 +82,7 @@ export class PlaywrightRunner implements TestRunner {
 
   private resolveCli(): string {
     try {
-      return this.cliPath ??= createRequire(path.join(this.cwd, "package.json")).resolve("@playwright/test/cli");
+      return createRequire(path.join(this.cwd, "package.json")).resolve("@playwright/test/cli");
     } catch {
       throw new Error(
         `Could not resolve @playwright/test from ${this.cwd}. Install it in your project before running the leak finder.`,

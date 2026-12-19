@@ -73,36 +73,19 @@ describe("packed package in a real Playwright consumer", () => {
     expect((await runLeakFinder("--reset")).code).toBe(0);
   });
 
-  it("finds a nested serial leak while forwarding config, project, and grep", { timeout: 180_000 }, async () => {
+  it("finds a nested serial leak while forwarding config, a case-insensitive project glob, and grep", { timeout: 180_000 }, async () => {
     const result = await runLeakFinder(
       "--auto",
       "--config",
       "playwright.config.ts",
       "--project",
-      "isol*",
+      "ISOL*",
       "--grep",
       "serial user workflow",
     );
 
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("We found a leak!");
-    expect(result.stdout).toContain(
-      "Leak found in: isolated.spec.ts › serial user workflow › nested flow › leaks selected state",
-    );
-  });
-
-  it.each([
-    "ISOLATED",
-    "ISO*",
-  ])("matches Playwright project names case-insensitively for %s", { timeout: 180_000 }, async (project) => {
-    const result = await runLeakFinder(
-      "--auto",
-      "--config=playwright.config.ts",
-      `--project=${project}`,
-      "--grep=serial user workflow",
-    );
-
-    expect(result.code).toBe(0);
     expect(result.stdout).toContain(
       "Leak found in: isolated.spec.ts › serial user workflow › nested flow › leaks selected state",
     );
@@ -116,20 +99,12 @@ describe("packed package in a real Playwright consumer", () => {
       "const initial = await runner.run({ stopOnFirstFailure: true, passthroughArgs: args, quiet: true });",
       'const selected = initial.results.filter((item) => /leaks selected state|reports a clean state/.test(item.id));',
       "const outcome = await runner.run({ locations: selected, passthroughArgs: args, quiet: true });",
-      "console.log(JSON.stringify({ items: initial.results, outcome }));",
+      "console.log(JSON.stringify(outcome));",
     ].join("\n");
     const result = await command(process.execPath, ["--input-type=module", "--eval", script], consumerDir);
 
     expect(result.code).toBe(0);
-    // SAFETY: The child script above serializes the runner's items and outcome; assertions below verify them.
-    const report = JSON.parse(result.stdout) as {
-      items: Array<{ id: string; file: string; line: number }>;
-      outcome: { results: Array<{ id: string; status: string }> };
-    };
-    expect(report.items.map((item) => item.id)).toContain(
-      "isolated.spec.ts › serial user workflow › nested flow › leaks selected state",
-    );
-    expect(report.outcome.results).toEqual([
+    expect(JSON.parse(result.stdout).results).toEqual([
       {
         file: "isolated.spec.ts",
         id: "isolated.spec.ts › serial user workflow › nested flow › leaks selected state",

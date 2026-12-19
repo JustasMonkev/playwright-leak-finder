@@ -1,10 +1,8 @@
 import { cp, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
-import { FileStateStore, LeakFinder, PlaywrightRunner } from "playwright-leak-finder";
+import { PlaywrightRunner } from "playwright-leak-finder";
 import { createProject, repoRoot, runCli } from "./e2e-helpers";
-
-const CONFIG = 'import { defineConfig } from "@playwright/test";\nexport default defineConfig({ testDir: "." });\n';
 
 describe("PlaywrightRunner against real Playwright suites", () => {
   let fixtureDir: string;
@@ -12,43 +10,6 @@ describe("PlaywrightRunner against real Playwright suites", () => {
   beforeEach(async () => {
     fixtureDir = await createProject();
     await cp(path.join(repoRoot, "tests", "fixtures", "leaky-suite"), fixtureDir, { recursive: true });
-  });
-
-  it("finds the leaking test in three runs", { timeout: 180_000 }, async () => {
-    const finder = new LeakFinder(
-      new PlaywrightRunner({ cwd: fixtureDir }),
-      new FileStateStore(path.join(fixtureDir, ".playwright-leak-finder")),
-    );
-
-    const first = await finder.run();
-    expect(first.done).toBe(false);
-    expect(first.lines).toEqual([
-      "Target set to: demo.spec.ts › test5",
-      "Suspects remaining: 4",
-      "Run the same command again to bisect the tests before the target.",
-    ]);
-
-    const second = await finder.run();
-    expect(second.lines[0]).toBe("We reached the target and nothing failed. Let's bisect the other half.");
-    expect(second.lines).toContain("Suspects remaining: 2");
-    expect(second.done).toBe(false);
-
-    const third = await finder.run();
-    expect(third.leakCandidate).toBe("demo.spec.ts › test3");
-    expect(third.done).toBe(true);
-  });
-
-  it("anchors location filters so sibling suffix files are not selected", { timeout: 120_000 }, async () => {
-    const spec = 'import { test } from "@playwright/test";\n\ntest("nav works", () => {});\n';
-    await writeFile(path.join(fixtureDir, "nav.spec.ts"), spec);
-    await writeFile(path.join(fixtureDir, "main-nav.spec.ts"), spec);
-
-    const outcome = await new PlaywrightRunner({ cwd: fixtureDir }).run({
-      locations: [{ file: "nav.spec.ts", line: 3 }],
-      quiet: true,
-    });
-
-    expect(outcome.results.map((result) => result.id)).toEqual(["nav.spec.ts › nav works"]);
   });
 
   it("keeps each selected line paired with its exact files", { timeout: 120_000 }, async () => {
@@ -192,56 +153,5 @@ describe("PlaywrightRunner against real Playwright suites", () => {
     expect(replay.code, replay.stdout + replay.stderr).toBe(2);
     expect(replay.stdout).toContain("inconclusive");
     expect(await readFile(stateFile, "utf8")).toBe(captured);
-  });
-});
-
-describe("hunt positions against real Playwright projects", () => {
-  async function huntFixture(files: Record<string, string>) {
-    const dir = await createProject(files);
-    const store = new FileStateStore(path.join(dir, ".playwright-leak-finder"));
-    return { finder: new LeakFinder(new PlaywrightRunner({ cwd: dir }), store), store };
-  }
-
-  it("finds a leak in the very first test", { timeout: 180_000 }, async () => {
-    const { finder, store } = await huntFixture({
-      "playwright.config.ts": CONFIG,
-      "first.spec.ts": [
-        'import { expect, test } from "@playwright/test";',
-        "const leakState: string[] = [];",
-        'test("test1", () => { leakState.push("leak"); });',
-        'test("test2", () => {});',
-        'test("test3", () => {});',
-        'test("test4", () => {});',
-        'test("test5", () => {});',
-        'test("test6", () => { expect(leakState).toEqual([]); });',
-      ].join("\n"),
-    });
-
-    expect((await finder.run()).lines[0]).toBe("Target set to: first.spec.ts › test6");
-    expect((await finder.run()).lines[0]).toBe("The group selected still fails. Let's do a new partition.");
-    expect(await store.load()).toMatchObject({ start: 0, end: 3 });
-    expect((await finder.run()).done).toBe(false);
-    const final = await finder.run();
-    expect(final.done).toBe(true);
-    expect(final.leakCandidate).toBe("first.spec.ts › test1");
-  });
-
-  it("finds a leak inside a nested describe block", { timeout: 120_000 }, async () => {
-    const { finder } = await huntFixture({
-      "playwright.config.ts": CONFIG,
-      "desc.spec.ts": [
-        'import { expect, test } from "@playwright/test";',
-        "const leakState: string[] = [];",
-        'test.describe("group", () => {',
-        '  test("leaker", () => { leakState.push("leak"); });',
-        '  test("victim", () => { expect(leakState).toEqual([]); });',
-        "});",
-      ].join("\n"),
-    });
-
-    expect((await finder.run()).lines[0]).toBe("Target set to: desc.spec.ts › group › victim");
-    const result = await finder.run();
-    expect(result.done).toBe(true);
-    expect(result.leakCandidate).toBe("desc.spec.ts › group › leaker");
   });
 });

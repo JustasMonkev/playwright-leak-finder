@@ -43,10 +43,8 @@ async function interrupt(args: string[], signal: NodeJS.Signals) {
     child.once("close", (code, receivedSignal) => resolve({ code, signal: receivedSignal }));
   });
   onTestFinished(async () => {
-    if (child.exitCode === null && child.signalCode === null) {
-      child.kill("SIGKILL");
-      await exited;
-    }
+    child.kill("SIGKILL"); // A no-op once the child has exited.
+    await exited;
   });
 
   const lines = createInterface({ input: child.stdout, signal: AbortSignal.timeout(15_000) });

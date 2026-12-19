@@ -82,7 +82,7 @@ export class FileStateStore implements StateStore {
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+  return typeof value === "object" && value !== null;
 }
 
 function isNonEmptyString(value: unknown): value is string {
@@ -108,17 +108,9 @@ function parseState(value: unknown): LeakFinderState | null {
 
   const targetIndex = items.length - 1;
   if (!isIntInRange(start, 0, targetIndex) || !isIntInRange(end, start, targetIndex)) return null;
-
-  const state: LeakFinderState = { target, playwrightArgs, items, start, end };
-  if (scanIndex !== undefined) {
-    if (start !== end || !isIntInRange(scanIndex, 0, targetIndex)) return null;
-    state.scanIndex = scanIndex;
-  } else if (start === end) {
-    return null;
-  }
-  if (checked !== undefined) {
-    if (!Array.isArray(checked) || !checked.every((i) => isIntInRange(i, 0, targetIndex - 1))) return null;
-    state.checked = checked;
-  }
-  return state;
+  // An empty range means fallback scanning, which needs a scanIndex; a non-empty one must not have it.
+  if (scanIndex === undefined ? start === end : start !== end || !isIntInRange(scanIndex, 0, targetIndex)) return null;
+  if (checked !== undefined &&
+      (!Array.isArray(checked) || !checked.every((i) => isIntInRange(i, 0, targetIndex - 1)))) return null;
+  return value as unknown as LeakFinderState;
 }

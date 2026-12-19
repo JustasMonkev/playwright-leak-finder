@@ -64,7 +64,7 @@ export class LeakFinder {
       .map(({ id, file, line }) => ({ id, file, line }));
     await this.store.save({
       target: failure.id,
-      playwrightArgs: [...args],
+      playwrightArgs: args,
       items,
       start: 0,
       end: failureIndex,
@@ -146,24 +146,23 @@ export class LeakFinder {
       ]);
     }
 
-    // A passing group can mask a leaking member. Remember the singletons that
-    // passed, so the fallback scan replays only the suspects never run alone.
-    const checked = suspects.length === 1 ? [...(state.checked ?? []), group.start] : state.checked;
-    const rest: LeakFinderState = { ...state, start: group.end, ...(checked && { checked }) };
-    if (rest.start === rest.end) {
-      return this.scanFrom(
-        rest,
-        0,
-        "Bisection exhausted its path; another test could have masked a leak in a passing group.",
-      );
+    // A passing group can mask a leaking member. If the binary path ends
+    // without a witness, check the singletons it never replayed on their own.
+    const passed: LeakFinderState = { ...state, start: group.end };
+    if (suspects.length === 1) passed.checked = [...(state.checked ?? []), group.start];
+    if (passed.start < passed.end) {
+      await this.store.save(passed);
+      return progress([
+        "We reached the target and nothing failed. Let's bisect the other half.",
+        `Suspects remaining: ${passed.end - passed.start}`,
+        `Current target is: ${state.target}`,
+      ]);
     }
-
-    await this.store.save(rest);
-    return progress([
-      "We reached the target and nothing failed. Let's bisect the other half.",
-      `Suspects remaining: ${rest.end - rest.start}`,
-      `Current target is: ${state.target}`,
-    ]);
+    return this.scanFrom(
+      passed,
+      0,
+      "Bisection exhausted its path; another test could have masked a leak in a passing group.",
+    );
   }
 
   /** Point the fallback scan at the first suspect from `from` that has not been replayed alone. */

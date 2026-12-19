@@ -13,11 +13,11 @@ class MemoryStateStore implements StateStore {
   private state: LeakFinderState | null = null;
 
   async load(): Promise<LeakFinderState | null> {
-    return this.state ? { ...this.state, items: [...this.state.items] } : null;
+    return this.state;
   }
 
   async save(state: LeakFinderState): Promise<void> {
-    this.state = { ...state, items: [...state.items] };
+    this.state = state;
   }
 
   async clear(): Promise<void> {
@@ -101,51 +101,37 @@ describe("LeakFinder", () => {
     expect(await store.load()).toMatchObject({ start, end });
   });
 
-  it("sets the target on the first failing run and trims items after the target", async () => {
+  it("sets the target, bisects the passing half, then converges on the leaking test", async () => {
     const store = new MemoryStateStore();
     const finder = new LeakFinder(leakySuite(), store);
 
-    const result = await finder.run();
-
-    expect(result.lines).toEqual([
-      "Target set to: demo.spec.ts › test5",
-      "Suspects remaining: 4",
-      "Run the same command again to bisect the tests before the target.",
-    ]);
-    expect(result.done).toBe(false);
-    expect(result.leakCandidate).toBeNull();
+    expect(await finder.run()).toEqual({
+      done: false,
+      leakCandidate: null,
+      lines: [
+        "Target set to: demo.spec.ts › test5",
+        "Suspects remaining: 4",
+        "Run the same command again to bisect the tests before the target.",
+      ],
+    });
     expect((await store.load())?.items).toHaveLength(5);
-  });
 
-  it("bisects the other half when the selected group passes", async () => {
-    const finder = new LeakFinder(leakySuite(), new MemoryStateStore());
-    await finder.run();
-
-    const result = await finder.run();
-
-    expect(result.lines[0]).toBe(
+    const half = await finder.run();
+    expect(half.done).toBe(false);
+    expect(half.lines.slice(0, 2)).toEqual([
       "We reached the target and nothing failed. Let's bisect the other half.",
-    );
-    expect(result.lines).toContain("Suspects remaining: 2");
-    expect(result.done).toBe(false);
-  });
-
-  it("converges on the leaking test", async () => {
-    const finder = new LeakFinder(leakySuite(), new MemoryStateStore());
-    await finder.run();
-
-    let result = await finder.run();
-    for (let step = 0; step < 10 && result.leakCandidate === null; step += 1) {
-      result = await finder.run();
-    }
-
-    expect(result.leakCandidate).toBe("demo.spec.ts › test3");
-    expect(result.done).toBe(true);
-    expect(result.lines).toEqual([
-      "We found a leak!",
-      "Leak found in: demo.spec.ts › test3",
-      "This search is finished but its state is still saved: run --reset before starting another one.",
+      "Suspects remaining: 2",
     ]);
+
+    expect(await finder.run()).toEqual({
+      done: true,
+      leakCandidate: "demo.spec.ts › test3",
+      lines: [
+        "We found a leak!",
+        "Leak found in: demo.spec.ts › test3",
+        "This search is finished but its state is still saved: run --reset before starting another one.",
+      ],
+    });
   });
 
   it("keeps narrowing when the selected group still fails", async () => {
