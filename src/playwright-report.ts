@@ -55,29 +55,37 @@ export default class LeakFinderReporter implements Reporter {
     const requireAllRepeats = process.env.PLAYWRIGHT_LEAK_FINDER_REQUIRE_ALL_REPEATS === "1";
     for (const test of this.started) {
       const name = test.parent.project()?.name ?? "";
-      let report = projects.get(name);
-      if (!report) {
-        report = { name, scheduled: false, results: [] };
-        projects.set(name, report);
+      let project = projects.get(name);
+      if (!project) {
+        project = { name, scheduled: false, results: [] };
+        projects.set(name, project);
       }
       // A skipped test can still distinguish a scheduled project from a blocked one.
-      report.scheduled ||= test.results.length > 0;
-      const status = OUTCOME_STATUS[test.outcome()];
-      const file = path.relative(this.rootDir, test.location.file).split(path.sep).join("/");
-      const result = { id: formatTestId(file, test), file, line: test.location.line, status };
+      project.scheduled ||= test.results.length > 0;
+      const result = this.toResult(test);
       if (repeats) {
         const key = declarationKey(test);
-        const previous = repeats.get(key);
-        if (previous) {
-          previous.status = mergeRepeatedStatus(previous.status, status, requireAllRepeats);
+        const first = repeats.get(key);
+        if (first) {
+          first.status = mergeRepeatedStatus(first.status, result.status, requireAllRepeats);
           continue;
         }
         repeats.set(key, result);
       }
-      report.results.push(result);
+      project.results.push(result);
     }
     const report: RunReport = { projects: [...projects.values()], firstError: this.firstError };
     await writeFile(process.env.PLAYWRIGHT_LEAK_FINDER_REPORT!, JSON.stringify(report));
+  }
+
+  private toResult(test: TestCase): TestResult {
+    const file = path.relative(this.rootDir, test.location.file).split(path.sep).join("/");
+    return {
+      id: formatTestId(file, test),
+      file,
+      line: test.location.line,
+      status: OUTCOME_STATUS[test.outcome()],
+    };
   }
 }
 

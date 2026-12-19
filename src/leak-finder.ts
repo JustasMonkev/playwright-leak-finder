@@ -1,6 +1,6 @@
 import type { TestResult, TestRunner } from "./playwright";
-import { parseProjectFilters } from "./playwright-options";
-import type { LeakFinderState, StateStore, TestItem } from "./state";
+import { parseForwardedArgs } from "./playwright-options";
+import { searchPhase, type LeakFinderState, type StateStore, type TestItem } from "./state";
 
 export interface LeakFinderReport {
   /** True when running again would not advance the search. */
@@ -22,16 +22,15 @@ export class LeakFinder {
     const state = await this.store.load();
     if (!state) return this.captureTarget(args);
 
-    if (state.playwrightArgs.length !== args.length ||
-        state.playwrightArgs.some((arg, index) => arg !== args[index])) {
+    if (!sameArgs(state.playwrightArgs, args)) {
       // This path bypasses the runner, but reserved flags are still CLI errors.
-      parseProjectFilters(args);
+      parseForwardedArgs(args);
       return done([
         "The forwarded Playwright arguments differ from those used for the saved search.",
         "Use the same arguments to resume it, or run --reset before starting a different search.",
       ]);
     }
-    return this.bisect(state, args);
+    return this.step(state, args);
   }
 
   /** First run: execute the suite until something fails and verify it passes alone. */
@@ -79,21 +78,20 @@ export class LeakFinder {
 
   /** Only a single matching target that meets Playwright's expectation is a reliable baseline. */
   private async verifyIsolation(target: TestItem, args: string[]): Promise<LeakFinderReport | null> {
-    const { results: isolated } = await this.runner.run({
+    const { results } = await this.runner.run({
       locations: [target],
       passthroughArgs: args,
       quiet: true,
       requireAllRepeats: true,
     });
-    const [alone] = isolated;
-    if (isolated.length === 1 && alone?.id === target.id && alone.file === target.file && alone.line === target.line) {
-      if (alone.status === "passed") return null;
-      if (alone.status === "failed") {
-        return done([
-          `${target.id} has an unexpected outcome on its own; no earlier test is needed to reproduce it.`,
-          "Fix that test first, then run the leak finder again.",
-        ]);
-      }
+    const [alone, ...others] = results;
+    const ranAlone = alone !== undefined && others.length === 0 && isSameTest(alone, target);
+    if (ranAlone && alone.status === "passed") return null;
+    if (ranAlone && alone.status === "failed") {
+      return done([
+        `${target.id} has an unexpected outcome on its own; no earlier test is needed to reproduce it.`,
+        "Fix that test first, then run the leak finder again.",
+      ]);
     }
     return done([
       `Could not verify ${target.id} on its own, so the search is inconclusive.`,
@@ -101,25 +99,17 @@ export class LeakFinder {
     ]);
   }
 
-  /** Subsequent runs: execute one bisection (or singleton fallback) step and persist progress. */
-  private async bisect(state: LeakFinderState, args: string[]): Promise<LeakFinderReport> {
-    const targetIndex = state.items.length - 1;
-    const scanning = state.start === state.end;
+  /** Later runs: replay one group of suspects before the target, then persist what that proved. */
+  private async step(state: LeakFinderState, args: string[]): Promise<LeakFinderReport> {
+    const phase = searchPhase(state);
+    if (phase.name === "exhausted") return noSingleLeak();
+    const group = phase.name === "scanning"
+      ? { start: phase.index, end: phase.index + 1 }
+      : { start: state.start, end: state.start + Math.ceil((state.end - state.start) / 2) };
 
-    let runStart: number;
-    let runEnd: number;
-    if (scanning) {
-      const idx = state.scanIndex ?? 0;
-      if (idx >= targetIndex) return noSingleLeak();
-      runStart = idx;
-      runEnd = idx + 1;
-    } else {
-      runStart = state.start;
-      runEnd = state.start + Math.ceil((state.end - state.start) / 2);
-    }
-
+    const suspects = state.items.slice(group.start, group.end);
     const { results } = await this.runner.run({
-      locations: [...state.items.slice(runStart, runEnd), state.items[targetIndex]!],
+      locations: [...suspects, state.items.at(-1)!],
       passthroughArgs: args,
     });
 
@@ -132,7 +122,7 @@ export class LeakFinder {
     }
 
     // A moved line or shared file:line may have selected a different test.
-    if (!matchesSelection(results, state.items, runStart, runEnd, target.id)) {
+    if (!ranAsSelected(results, suspects, state.target)) {
       return done([
         "The tests that ran are not the ones selected, so this step is inconclusive.",
         "Check for changed test order, moved spec lines, or several tests sharing a file:line.",
@@ -141,85 +131,79 @@ export class LeakFinder {
     }
 
     const targetFailed = target.status === "failed";
-    if (targetFailed && runEnd - runStart === 1) {
-      const culprit = state.items[runStart]!.id;
-      return done(
-        [
-          "We found a leak!",
-          `Leak found in: ${culprit}`,
-          "This search is finished but its state is still saved: run --reset before starting another one.",
-        ],
-        culprit,
-      );
-    }
+    if (targetFailed && suspects.length === 1) return leakFound(suspects[0]!.id);
 
-    if (scanning) {
-      const next = nextUnchecked(runEnd, targetIndex, state.checked);
-      await this.store.save({ ...state, scanIndex: next });
-      if (next >= targetIndex) return noSingleLeak();
-      return progress([
-        "This individual test did not reproduce the failure.",
-        `Next individual replay: ${state.items[next]!.id}`,
-      ]);
+    if (phase.name === "scanning") {
+      return this.scanFrom(state, group.end, "This individual test did not reproduce the failure.");
     }
 
     if (targetFailed) {
-      await this.store.save({ ...state, start: runStart, end: runEnd });
+      await this.store.save({ ...state, start: group.start, end: group.end });
       return progress([
         "The group selected still fails. Let's do a new partition.",
-        `Suspects remaining: ${runEnd - runStart}`,
+        `Suspects remaining: ${suspects.length}`,
         `Current target is: ${state.target}`,
       ]);
     }
 
-    // A passing group can mask a leaking member. If the binary path ends
-    // without a witness, check the singletons it never replayed on their own.
-    const checked = runEnd - runStart === 1 ? [...(state.checked ?? []), runStart] : state.checked;
-    if (runEnd === state.end) {
-      const next = nextUnchecked(0, targetIndex, checked);
-      await this.store.save({
-        ...state,
-        start: runEnd,
-        end: state.end,
-        scanIndex: next,
-        ...(checked ? { checked } : {}),
-      });
-      if (next >= targetIndex) return noSingleLeak();
-      return progress([
+    // A passing group can mask a leaking member. Remember the singletons that
+    // passed, so the fallback scan replays only the suspects never run alone.
+    const checked = suspects.length === 1 ? [...(state.checked ?? []), group.start] : state.checked;
+    const rest: LeakFinderState = { ...state, start: group.end, ...(checked && { checked }) };
+    if (rest.start === rest.end) {
+      return this.scanFrom(
+        rest,
+        0,
         "Bisection exhausted its path; another test could have masked a leak in a passing group.",
-        `Next individual replay: ${state.items[next]!.id}`,
-      ]);
+      );
     }
 
-    await this.store.save({
-      ...state,
-      start: runEnd,
-      end: state.end,
-      ...(checked ? { checked } : {}),
-    });
+    await this.store.save(rest);
     return progress([
       "We reached the target and nothing failed. Let's bisect the other half.",
-      `Suspects remaining: ${state.end - runEnd}`,
+      `Suspects remaining: ${rest.end - rest.start}`,
       `Current target is: ${state.target}`,
     ]);
   }
-}
 
-function nextUnchecked(from: number, limit: number, checked?: readonly number[]): number {
-  let index = from;
-  while (index < limit && checked?.includes(index)) index++;
-  return index;
-}
+  /** Point the fallback scan at the first suspect from `from` that has not been replayed alone. */
+  private async scanFrom(state: LeakFinderState, from: number, reason: string): Promise<LeakFinderReport> {
+    const targetIndex = state.items.length - 1;
+    let next = from;
+    while (next < targetIndex && state.checked?.includes(next)) next++;
 
-function matchesSelection(results: TestResult[], items: TestItem[], start: number, end: number, target: string) {
-  if (results.length !== end - start + 1 || results.at(-1)?.id !== target) return false;
-  const seen = new Set<string>();
-  for (let i = start; i < end; i++) {
-    const id = items[i]!.id;
-    if (results[i - start]!.id !== id || seen.has(id)) return false;
-    seen.add(id);
+    await this.store.save({ ...state, scanIndex: next });
+    if (next >= targetIndex) return noSingleLeak();
+    return progress([reason, `Next individual replay: ${state.items[next]!.id}`]);
   }
-  return true;
+}
+
+function sameArgs(saved: readonly string[], current: readonly string[]): boolean {
+  return saved.length === current.length && saved.every((arg, index) => arg === current[index]);
+}
+
+function isSameTest(a: TestItem, b: TestItem): boolean {
+  return a.id === b.id && a.file === b.file && a.line === b.line;
+}
+
+/** True when exactly the selected suspects ran, once each and in order, followed by the target. */
+function ranAsSelected(results: TestResult[], suspects: TestItem[], target: string): boolean {
+  const suspectIds = suspects.map((suspect) => suspect.id);
+  const expected = [...suspectIds, target];
+  return new Set(suspectIds).size === suspectIds.length &&
+    results.length === expected.length &&
+    results.every((result, index) => result.id === expected[index]);
+}
+
+function leakFound(culprit: string): LeakFinderReport {
+  return done(
+    [
+      "We found a leak!",
+      `Leak found in: ${culprit}`,
+      "This search is finished but its state is still saved: run --reset before starting another one.",
+    ],
+    culprit,
+  );
 }
 
 function noSingleLeak(): LeakFinderReport {

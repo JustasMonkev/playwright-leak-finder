@@ -13,7 +13,11 @@ const VALUE_TAKING_ARGS = new Set([
   "--tsconfig", "-u", "--update-snapshots", "--update-source-method",
 ]);
 
-export function parseProjectFilters(args: readonly string[]): RegExp[] {
+// Keeps each filter argument, and the regex Playwright compiles from it, small.
+const MAX_FILTER_LENGTH = 2_048;
+
+/** Reject forwarded arguments that would break the search; return the `--project` patterns among the rest. */
+export function parseForwardedArgs(args: readonly string[]): RegExp[] {
   const reserved = args.find(isReservedArg);
   if (reserved !== undefined) {
     throw new Error(
@@ -47,37 +51,47 @@ export function parseProjectFilters(args: readonly string[]): RegExp[] {
 export function buildRunArgs(options: RunOptions): string[] {
   const args = ["--workers=1"];
   if (options.stopOnFirstFailure) args.push("--max-failures=1");
-  // Playwright checks each positional filter against every declaration. A
-  // single file regex for a shared line is equivalent to OR-ing its filters.
-  const byLine = new Map<number, Set<string>>();
-  for (const { file, line } of options.locations ?? []) {
+  return [...args, ...locationFilters(options.locations ?? [])];
+}
+
+// Playwright checks each positional filter against every declaration. A
+// single file regex for a shared line is equivalent to OR-ing its filters.
+function locationFilters(locations: NonNullable<RunOptions["locations"]>): string[] {
+  const filters: string[] = [];
+  const filesByLine = new Map<number, Set<string>>();
+  for (const { file, line } of locations) {
     // A line break prevents Playwright from parsing /regex/:line. Keep such
     // a path separate so it cannot invalidate another file's filter.
     if (/[\r\n\u2028\u2029]/u.test(file)) {
-      args.push(locationFilter([formatFilePattern(file)], line));
+      filters.push(locationFilter([formatFilePattern(file)], line));
       continue;
     }
-    const files = byLine.get(line);
+    const files = filesByLine.get(line);
     if (files) files.add(file);
-    else byLine.set(line, new Set([file]));
+    else filesByLine.set(line, new Set([file]));
   }
-  for (const [line, files] of byLine) {
-    let group: string[] = [];
-    let length = 0;
-    for (const file of files) {
-      const pattern = formatFilePattern(file);
-      // Bound individual arguments as well as the size of each compiled regex.
-      if (length && length + pattern.length > 2_048) {
-        args.push(locationFilter(group, line));
-        group = [];
-        length = 0;
-      }
-      group.push(pattern);
-      length += pattern.length + 1;
+  for (const [line, files] of filesByLine) {
+    for (const patterns of boundedGroups([...files].map(formatFilePattern))) {
+      filters.push(locationFilter(patterns, line));
     }
-    args.push(locationFilter(group, line));
   }
-  return args;
+  return filters;
+}
+
+/** Split patterns into consecutive groups that each fit in MAX_FILTER_LENGTH once joined. */
+function* boundedGroups(patterns: readonly string[]): Generator<string[]> {
+  let group: string[] = [];
+  let length = 0;
+  for (const pattern of patterns) {
+    if (length && length + pattern.length > MAX_FILTER_LENGTH) {
+      yield group;
+      group = [];
+      length = 0;
+    }
+    group.push(pattern);
+    length += pattern.length + 1;
+  }
+  if (group.length) yield group;
 }
 
 function isReservedArg(arg: string): boolean {
