@@ -15,13 +15,28 @@ export interface LeakFinderState {
   playwrightArgs: string[];
   /** Ordered snapshot of the suspects followed by the target as the last item. */
   items: TestItem[];
-  /** Active suspect range [start, end). When start === end, scanning singletons from scanIndex. */
+  /** Active suspect range [start, end). An empty range means bisection is over: see `searchPhase`. */
   start: number;
   end: number;
   /** Next predecessor index to replay in fallback scan; items.length - 1 means finished. */
   scanIndex?: number;
   /** Suspect indices already verified individually during bisection. */
   checked?: number[];
+}
+
+export type SearchPhase =
+  /** Halving the suspect range [start, end). */
+  | { name: "bisecting" }
+  /** Bisection found no witness: replaying the predecessor at `index` on its own. */
+  | { name: "scanning"; index: number }
+  /** Every predecessor was replayed alone and none reproduced the failure. */
+  | { name: "exhausted" };
+
+/** Decode where a saved search stands from its range and scan position. */
+export function searchPhase(state: LeakFinderState): SearchPhase {
+  if (state.start < state.end) return { name: "bisecting" };
+  const index = state.scanIndex ?? 0;
+  return index < state.items.length - 1 ? { name: "scanning", index } : { name: "exhausted" };
 }
 
 export interface StateStore {

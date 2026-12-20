@@ -4,7 +4,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { LeakFinder } from "./leak-finder";
 import { PlaywrightInterruptedError, PlaywrightRunner } from "./playwright";
-import { FileStateStore, type LeakFinderState } from "./state";
+import { FileStateStore, searchPhase, type LeakFinderState, type StateStore } from "./state";
+
+const EXIT_OK = 0;
+const EXIT_ERROR = 1;
+const EXIT_NO_LEAK = 2;
 
 const HELP = `playwright-leak-finder — find the test that leaks state into a failing one
 
@@ -45,52 +49,68 @@ function parseArgs(argv: readonly string[]) {
 
 function status(state: LeakFinderState | null): string {
   if (!state) return "No active search. Run playwright-leak-finder to start one.";
-  const targetIndex = state.items.length - 1;
-  const detail = state.start === state.end
-    ? (state.scanIndex ?? 0) >= targetIndex
-      ? "Search finished: no individual predecessor reproduced the failure."
-      : `Next step: individual replay of ${state.items[state.scanIndex ?? 0]!.id}`
-    : `Suspects remaining: ${state.end - state.start}`;
-  return `Current target is: ${state.target}\n${detail}`;
+  return `Current target is: ${state.target}\n${nextStep(state)}`;
 }
 
-async function main() {
+function nextStep(state: LeakFinderState): string {
+  const phase = searchPhase(state);
+  switch (phase.name) {
+    case "bisecting": return `Suspects remaining: ${state.end - state.start}`;
+    case "scanning": return `Next step: individual replay of ${state.items[phase.index]!.id}`;
+    case "exhausted": return "Search finished: no individual predecessor reproduced the failure.";
+  }
+}
+
+async function main(): Promise<number> {
   const { command, auto, playwrightArgs } = parseArgs(process.argv.slice(2));
   const store = new FileStateStore();
   switch (command) {
-    case "help": return console.log(HELP);
-    case "status": return console.log(status(await store.load()));
+    case "help":
+      console.log(HELP);
+      return EXIT_OK;
+    case "status":
+      console.log(status(await store.load()));
+      return EXIT_OK;
     case "reset":
       await store.clear();
-      return console.log("Leak finder state cleared.");
+      console.log("Leak finder state cleared.");
+      return EXIT_OK;
+    case "run":
+      return withTransformCache(() => search(store, playwrightArgs, auto));
   }
+}
 
-  // Concurrent cold transforms can erase each other's source maps. Reuse one cache per search.
-  let cache: string | undefined;
-  if (!process.env.PLAYWRIGHT_TRANSFORM_CACHE_DIR && !process.env.PWTEST_CACHE_DIR) {
-    cache = await mkdtemp(path.join(tmpdir(), "playwright-leak-finder-transforms-"));
-    process.env.PWTEST_CACHE_DIR = cache;
+/** Run one search step, or with `auto` every step until the search finishes. */
+async function search(store: StateStore, playwrightArgs: string[], auto: boolean): Promise<number> {
+  const finder = new LeakFinder(new PlaywrightRunner(), store);
+  const rule = "=".repeat(25);
+  while (true) {
+    const { lines, done, leakCandidate } = await finder.run(playwrightArgs);
+    console.log(`\n${rule} Leak finder ${rule}\n${lines.join("\n")}`);
+    if (done) return leakCandidate === null ? EXIT_NO_LEAK : EXIT_OK;
+    if (!auto) return EXIT_OK;
   }
+}
+
+// Concurrent cold transforms can erase each other's source maps. Reuse one cache per search.
+async function withTransformCache<T>(work: () => Promise<T>): Promise<T> {
+  if (process.env.PLAYWRIGHT_TRANSFORM_CACHE_DIR || process.env.PWTEST_CACHE_DIR) return work();
+  const cache = await mkdtemp(path.join(tmpdir(), "playwright-leak-finder-transforms-"));
+  process.env.PWTEST_CACHE_DIR = cache;
   try {
-    const finder = new LeakFinder(new PlaywrightRunner(), store);
-    const rule = "=".repeat(25);
-    while (true) {
-      const { lines, done, leakCandidate } = await finder.run(playwrightArgs);
-      console.log(`\n${rule} Leak finder ${rule}\n${lines.join("\n")}`);
-      if (done || !auto) return done && leakCandidate === null ? 2 : 0;
-    }
+    return await work();
   } finally {
-    if (cache) await rm(cache, { recursive: true, force: true });
+    await rm(cache, { recursive: true, force: true });
   }
 }
 
 try {
-  process.exitCode = (await main()) ?? 0;
+  process.exitCode = await main();
 } catch (error) {
   if (error instanceof PlaywrightInterruptedError) {
     process.kill(process.pid, error.signal);
   } else {
     console.error(error instanceof Error ? error.message : error);
-    process.exitCode = 1;
+    process.exitCode = EXIT_ERROR;
   }
 }

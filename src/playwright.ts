@@ -5,8 +5,8 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildRunArgs, parseProjectFilters } from "./playwright-options";
-import type { RunReport } from "./playwright-report";
+import { buildRunArgs, parseForwardedArgs } from "./playwright-options";
+import type { ProjectReport, RunReport } from "./playwright-report";
 import type { TestItem } from "./state";
 
 export type TestStatus = "passed" | "failed" | "skipped";
@@ -60,7 +60,7 @@ export class PlaywrightRunner implements TestRunner {
 
   async run(options: RunOptions = {}): Promise<RunOutcome> {
     const { passthroughArgs = [], quiet = false, requireAllRepeats = false } = options;
-    const projectFilters = parseProjectFilters(passthroughArgs);
+    const projectFilters = parseForwardedArgs(passthroughArgs);
     const outputDir = await mkdtemp(path.join(os.tmpdir(), "playwright-leak-finder-"));
     const outputFile = path.join(outputDir, "report.json");
     try {
@@ -164,10 +164,12 @@ async function readReport(
     throw new Error(`Playwright exited with code ${exitCode} without a failing test.${reason}`);
   }
 
-  const matches = (name: string) => projectFilters.some((pattern) => pattern.test(name));
-  const selected = projectFilters.length ? run.projects.filter(({ name }) => matches(name)) : run.projects;
-  if (selected.length < run.projects.length && !selected.some((project) => project.scheduled)) {
-    const failures = run.projects.filter(({ name }) => !matches(name)).flatMap(({ name, results }) =>
+  const isSelected = ({ name }: ProjectReport) =>
+    projectFilters.length === 0 || projectFilters.some((pattern) => pattern.test(name));
+  const selected = run.projects.filter(isSelected);
+  const dependencies = run.projects.filter((project) => !isSelected(project));
+  if (dependencies.length && !selected.some((project) => project.scheduled)) {
+    const failures = dependencies.flatMap(({ name, results }) =>
       results.filter(failed).map((test) => `  [${name}] ${test.id}`),
     );
     if (failures.length) {
