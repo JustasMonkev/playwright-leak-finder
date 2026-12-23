@@ -1,5 +1,7 @@
 # playwright-leak-finder
 
+[![Support my work on Ko-fi](https://img.shields.io/badge/Support%20my%20work-Ko--fi-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/justasmonkev)
+
 You have a [Playwright](https://playwright.dev) test that passes when executed
 alone but fails when running the whole suite. What's happening? Most likely
 some earlier test leaks state (globals, storage, a shared server, ...) that
